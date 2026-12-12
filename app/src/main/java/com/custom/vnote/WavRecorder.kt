@@ -1,4 +1,4 @@
-package com.custom.voicetotxt
+package com.custom.vnote
 
 import android.media.AudioFormat
 import android.media.AudioRecord
