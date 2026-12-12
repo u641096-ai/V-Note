@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "VoiceToTxt"
+rootProject.name = "V-Note"
 include ':app'
