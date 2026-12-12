@@ -1,4 +1,4 @@
-package com.custom.voicetotxt
+package com.custom.vnote
 
 import android.Manifest
 import android.app.Activity
