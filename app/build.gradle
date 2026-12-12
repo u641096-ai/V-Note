@@ -4,15 +4,21 @@ plugins {
 }
 
 android {
-    namespace 'com.custom.voicetotxt'
+    namespace 'com.custom.vnote'
     compileSdk 33
 
     defaultConfig {
-        applicationId "com.custom.voicetotxt"
+        applicationId "com.custom.vnote"
         minSdk 26
         targetSdk 29
         versionCode 1
         versionName "1.0"
+    }
+
+    applicationVariants.all { variant ->
+        variant.outputs.all {
+            outputFileName = "V-Note.apk"
+        }
     }
 
     compileOptions {
