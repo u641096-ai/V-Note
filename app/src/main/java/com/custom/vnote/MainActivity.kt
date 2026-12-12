@@ -1266,7 +1266,7 @@ class MainActivity : Activity() {
         modelName: String,
         language: String
     ): String {
-        val boundary = "----VoiceToTxtBoundary" + System.currentTimeMillis()
+        val boundary = "----VNoteBoundary" + System.currentTimeMillis()
         val promptText = getPromptForLanguage(language)
         val url = URL(baseUrl + "audio/transcriptions")
         val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -1337,10 +1337,10 @@ class MainActivity : Activity() {
             val keyword = cleanChars.take(10).ifEmpty { "메모" }
 
             val dateStr = SimpleDateFormat("yyMMdd", Locale.getDefault()).format(Date())
-            val dir = File(Environment.getExternalStorageDirectory(), "EinkSTT")
+            val dir = File(Environment.getExternalStorageDirectory(), "V-Note")
             if (!dir.exists()) dir.mkdirs()
 
-            val baseName = "stt" + dateStr + "_" + keyword
+            val baseName = "vnote" + dateStr + "_" + keyword
             var targetFile = File(dir, "$baseName.txt")
             var index = 1
             while (targetFile.exists()) {
