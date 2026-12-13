@@ -2,17 +2,11 @@ package com.custom.vnote
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Bundle
-import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
@@ -30,27 +24,12 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.DataOutputStream
-import java.io.File
-import java.io.FileInputStream
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URL
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-class MainActivity : Activity() {
-    private var wavRecorder: WavRecorder? = null
-    private var audioFile: File? = null
-    private var hasPendingAudio = false
-    private var isProcessing = false
-    private var isStartupCheckInProgress = false
-    private var receivedText = ""
+class MainActivity : Activity(), VNoteEngine.Listener {
+    private lateinit var engine: VNoteEngine
 
     private var lastStatusMessage = "연결확인"
     private var lastStatusIsError = true
@@ -66,20 +45,10 @@ class MainActivity : Activity() {
     private var isCapturingKey = false
     private var onKeyCaptured: ((Int) -> Unit)? = null
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val maxRecordMs = 10 * 60 * 1000L
-    private val autoTimeoutRunnable = Runnable { processAudio(autoClose = true) }
-
-    private val netWatchRunnable = object : Runnable {
-        override fun run() {
-            if (wavRecorder?.isRecording != true && !isProcessing) {
-                attemptStartWhenReady()
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        engine = VNoteEngine(applicationContext, this)
 
         window.apply {
             addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -109,36 +78,71 @@ class MainActivity : Activity() {
         rootContainer.addView(settingsPageLayout)
         setContentView(rootContainer)
 
+        if (savedInstanceState == null) {
+            engine.playStartupChime()
+        }
+
         val perms = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.WRITE_EXTERNAL_STORAGE)
         if (perms.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
             requestPermissions(perms, 100)
         } else {
-            prepareInitialState()
+            engine.prepareInitialState()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        modelView.text = formatMainModelLabel()
+        resultEdit.textSize = VNotePrefs.getBodyFontSize(this)
+    }
+
+    override fun onStatusChanged(message: String, isError: Boolean) {
+        if (isFinishing || isDestroyed) return
+        updateStatus(message, isError)
+    }
+
+    override fun onResultTextChanged(text: String, visible: Boolean) {
+        if (isFinishing || isDestroyed) return
+        resultEdit.setText(text)
+        resultEdit.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    override fun onToast(message: String) {
+        if (isFinishing || isDestroyed) return
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onExitRequested(removeTask: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (removeTask) {
+            finishAndRemoveTask()
+        } else {
+            finish()
         }
     }
 
     private fun refreshMainPageUI() {
-        val currentText = if (::resultEdit.isInitialized) resultEdit.text.toString() else receivedText
+        val currentText = if (::resultEdit.isInitialized) resultEdit.text.toString() else ""
         val isResultVisible = if (::resultEdit.isInitialized) resultEdit.visibility == View.VISIBLE else false
 
         rootContainer.removeView(mainPageLayout)
         mainPageLayout = buildMainPageLayout()
         rootContainer.addView(mainPageLayout, 0)
 
-        if (isResultVisible || receivedText.isNotEmpty()) {
-            resultEdit.setText(currentText.ifEmpty { receivedText })
+        if (isResultVisible || currentText.isNotEmpty()) {
+            resultEdit.setText(currentText)
             resultEdit.visibility = View.VISIBLE
         }
     }
 
     private fun formatMainModelLabel(): String {
-        val lang = getSavedLanguage()
+        val lang = VNotePrefs.getLanguage(this)
         val langDisplay = if (lang.isEmpty()) "auto" else lang
-        return "Model: ${getSavedModel()} ($langDisplay)"
+        return "Model: ${VNotePrefs.getModel(this)} ($langDisplay)"
     }
 
     private fun buildMainPageLayout(): LinearLayout {
-        val btnSize = getSavedButtonFontSize()
+        val btnSize = VNotePrefs.getButtonFontSize(this)
         val scale = btnSize / 13.5f
         val strokeWidthPx = max(1, (2f * scale).roundToInt())
         val outerMarginPx = 10
@@ -173,7 +177,7 @@ class MainActivity : Activity() {
                 Gravity.CENTER
             )
             setOnClickListener {
-                if (wavRecorder?.isRecording != true && !isProcessing) checkReadyState()
+                if (!engine.isBusyOrRecording()) engine.checkReadyState()
             }
         }
         updateStatus(lastStatusMessage, isError = lastStatusIsError)
@@ -184,7 +188,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.CENTER_VERTICAL
             )
-            setOnClickListener { openSettingsPage() }
+            setOnClickListener { if (!engine.isExiting) openSettingsPage() }
         }
 
         topBar.addView(statusView)
@@ -231,7 +235,7 @@ class MainActivity : Activity() {
 
         resultEdit = EditText(this).apply {
             setText("")
-            textSize = getSavedFontSize()
+            textSize = VNotePrefs.getBodyFontSize(this@MainActivity)
             setTextColor(Color.BLACK)
             setBackgroundColor(Color.WHITE)
             gravity = Gravity.START or Gravity.TOP
@@ -263,27 +267,34 @@ class MainActivity : Activity() {
         val autoBtn = createEinkButton("Auto", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { handleAutoButton() }
+            setOnClickListener { engine.handleAutoAction() }
         }
         val recordBtn = createEinkButton("◉", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { handleRecordOnlyButton() }
+            setOnClickListener { engine.handleRecordOnlyAction() }
         }
         val sendCheckBtn = createEinkButton("➤ | ✓", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { processAudio(autoClose = false) }
+            setOnClickListener { engine.processAudio(autoClose = false) }
         }
         val saveCloseBtn = createEinkButton("↓| X", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { handleSaveAndClose() }
+            setOnClickListener {
+                val boxText = if (resultEdit.visibility == View.VISIBLE) {
+                    resultEdit.text.toString().trim()
+                } else {
+                    ""
+                }
+                engine.handleSaveAndClose(boxText)
+            }
         }
         val resetBtn = createEinkButton("⌫", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { resetAppToInitial() }
+            setOnClickListener { engine.resetToInitial() }
         }
 
         btnRow.addView(autoBtn)
@@ -305,16 +316,10 @@ class MainActivity : Activity() {
         return layout
     }
 
-    override fun onResume() {
-        super.onResume()
-        modelView.text = formatMainModelLabel()
-        resultEdit.textSize = getSavedFontSize()
-    }
-
     private fun updateStatus(message: String, isError: Boolean = false) {
         lastStatusMessage = message
         lastStatusIsError = isError
-        val baseStatusSize = getSavedStatusFontSize()
+        val baseStatusSize = VNotePrefs.getStatusFontSize(this)
         if (isError) {
             statusView.text = "⚠\uFE0E ${message}!! ⚠\uFE0E"
             statusView.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD))
@@ -327,7 +332,7 @@ class MainActivity : Activity() {
     }
 
     private fun createEinkButton(label: String, size: Float, padH: Int, padV: Int): Button {
-        val scale = getSavedButtonFontSize() / 13.5f
+        val scale = VNotePrefs.getButtonFontSize(this) / 13.5f
         val strokeWidthPx = max(1, (2f * scale).roundToInt())
         val scaledPadH = max(2, (padH * scale).roundToInt())
         val scaledPadV = max(4, (padV * scale).roundToInt())
@@ -354,7 +359,7 @@ class MainActivity : Activity() {
     }
 
     private fun createEinkBoxDrawable(cornerDp: Float = 8f): GradientDrawable {
-        val scale = getSavedButtonFontSize() / 13.5f
+        val scale = VNotePrefs.getButtonFontSize(this) / 13.5f
         val strokeWidthPx = max(1, (2f * scale).roundToInt())
         return GradientDrawable().apply {
             setColor(Color.WHITE)
@@ -363,159 +368,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun getDefaultBaseUrl(): String {
-        return StringBuilder()
-            .append("https://")
-            .append("api.")
-            .append("groq.")
-            .append("com/")
-            .append("openai/")
-            .append("v1/")
-            .toString()
-    }
-
-    private fun normalizeBaseUrl(rawUrl: String): String {
-        val trimmed = rawUrl.replace(Regex("\\s+"), "").ifEmpty { getDefaultBaseUrl() }
-        return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
-    }
-
-    private fun getSavedBaseUrl(): String {
-        val saved = getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getString("api_base_url", getDefaultBaseUrl()) ?: getDefaultBaseUrl()
-        return normalizeBaseUrl(saved)
-    }
-
-    private fun getSavedApiKey(): String {
-        return (getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getString("groq_api_key", "") ?: "").replace(Regex("\\s+"), "")
-    }
-
-    private fun getSavedModel(): String {
-        return (getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getString("groq_model", "whisper-large-v3-turbo") ?: "whisper-large-v3-turbo").trim()
-    }
-
-    private fun getSavedModelList(): List<String> {
-        val raw = getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getString("cached_models_list", "") ?: ""
-        val parsed = raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-        val current = getSavedModel()
-        if (current.isNotEmpty() && !parsed.contains(current)) {
-            parsed.add(0, current)
-        }
-        return parsed.distinct()
-    }
-
-    private fun getSavedLanguage(): String {
-        return (getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getString("stt_language", "ko") ?: "ko").trim()
-    }
-
-    private fun getSavedStatusFontSize(): Float {
-        return getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getFloat("status_font_size", 23f)
-    }
-
-    private fun getSavedFontSize(): Float {
-        return getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getFloat("body_font_size", 18f)
-    }
-
-    private fun getSavedButtonFontSize(): Float {
-        return getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getFloat("button_font_size", 13.5f)
-    }
-
-    private fun getSavedAutoSaveKey(): Int {
-        return getSharedPreferences("stt_prefs", Context.MODE_PRIVATE)
-            .getInt("auto_save_key_code", KeyEvent.KEYCODE_NUMPAD_1)
-    }
-
     private fun formatKeyName(keyCode: Int): String {
         return KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")
     }
 
     private fun formatSizeNumber(value: Float): String {
         return if (value % 1f == 0f) value.toInt().toString() else value.toString()
-    }
-
-    private fun isNetworkConnected(): Boolean {
-        return try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun checkReadyState(): Boolean {
-        if (wavRecorder?.isRecording == true || isProcessing) return true
-        val hasPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (!hasPerm || !isNetworkConnected() || getSavedApiKey().isEmpty()) {
-            updateStatus("연결상태확인", isError = true)
-            return false
-        }
-        updateStatus("준비완료", isError = false)
-        return true
-    }
-
-    // 대기 상태에서 누르면 녹음 시작, 녹음 중(또는 전송 실패 대기 중)에 누르면
-    // 녹음 완료 -> 전송 -> 수신(화면 미표시) -> 저장 -> 앱 종료
-    private fun handleAutoButton() {
-        if (isProcessing) return
-
-        if (wavRecorder?.isRecording == true || (hasPendingAudio && audioFile?.exists() == true)) {
-            processAudio(autoClose = true)
-        } else {
-            if (!checkReadyState()) return
-            receivedText = ""
-            resultEdit.setText("")
-            resultEdit.visibility = View.GONE
-            hasPendingAudio = false
-            startRecording()
-        }
-    }
-
-    private fun handleRecordOnlyButton() {
-        if (isProcessing) return
-        if (wavRecorder?.isRecording == true) {
-            Toast.makeText(this, "이미 녹음 중입니다.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!checkReadyState()) return
-        receivedText = ""
-        resultEdit.setText("")
-        resultEdit.visibility = View.GONE
-        hasPendingAudio = false
-        startRecording()
-    }
-
-    private fun handleSaveAndClose() {
-        if (isProcessing) return
-        val currentBoxText = if (resultEdit.visibility == View.VISIBLE) {
-            resultEdit.text.toString().trim()
-        } else {
-            ""
-        }
-
-        if (wavRecorder?.isRecording == true) {
-            handler.removeCallbacks(autoTimeoutRunnable)
-            wavRecorder?.stop()
-            wavRecorder = null
-        }
-
-        if (currentBoxText.isNotEmpty()) {
-            hasPendingAudio = false
-            saveTextAndExit(currentBoxText)
-        } else {
-            handler.removeCallbacksAndMessages(null)
-            hasPendingAudio = false
-            audioFile?.delete()
-            audioFile = null
-            finishAndRemoveTask()
-        }
     }
 
     private fun closeSettingsPage() {
@@ -552,7 +410,7 @@ class MainActivity : Activity() {
         isCapturingKey = false
         onKeyCaptured = null
 
-        val uiSize = getSavedButtonFontSize()
+        val uiSize = VNotePrefs.getButtonFontSize(this)
         val scale = uiSize / 13.5f
         val strokeWidthPx = max(1, (2f * scale).roundToInt())
 
@@ -620,8 +478,8 @@ class MainActivity : Activity() {
         }
 
         val urlInput = EditText(this).apply {
-            hint = getDefaultBaseUrl()
-            setText(getSavedBaseUrl())
+            hint = VNotePrefs.getDefaultBaseUrl()
+            setText(VNotePrefs.getBaseUrl(this@MainActivity))
             setTextColor(Color.BLACK)
             textSize = uiSize
             isSingleLine = true
@@ -630,7 +488,7 @@ class MainActivity : Activity() {
 
         val resetUrlBtn = createEinkButton("기본값", uiSize * 0.9f, 16, 10).apply {
             setOnClickListener {
-                urlInput.setText(getDefaultBaseUrl())
+                urlInput.setText(VNotePrefs.getDefaultBaseUrl())
                 urlInput.setSelection(urlInput.text.length)
             }
         }
@@ -653,7 +511,7 @@ class MainActivity : Activity() {
         var isKeyVisible = false
         val keyInput = EditText(this).apply {
             hint = "gsk_... 또는 sk-..."
-            setText(getSavedApiKey())
+            setText(VNotePrefs.getApiKey(this@MainActivity))
             setTextColor(Color.BLACK)
             textSize = uiSize
             transformationMethod = PasswordTransformationMethod.getInstance()
@@ -673,7 +531,6 @@ class MainActivity : Activity() {
         keyRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(10, 1) })
         keyRow.addView(toggleKeyBtn)
 
-        // [모델 불러오기&연결테스트] 버튼 및 하단 상태/에러 메시지
         val testResultView = TextView(this).apply {
             text = "▶ URL과 API Key 입력 후 [모델 불러오기 & 연결테스트]를 누르세요."
             setTextColor(Color.BLACK)
@@ -681,7 +538,7 @@ class MainActivity : Activity() {
             setPadding(0, 10, 0, 14)
         }
 
-        val availableModels = getSavedModelList().toMutableList()
+        val availableModels = VNotePrefs.getModelList(this).toMutableList()
         val modelAdapter = createEinkSpinnerAdapter(availableModels, uiSize)
 
         val modelLabel = TextView(this).apply {
@@ -699,7 +556,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            val savedIndex = availableModels.indexOf(getSavedModel())
+            val savedIndex = availableModels.indexOf(VNotePrefs.getModel(this@MainActivity))
             if (savedIndex >= 0) setSelection(savedIndex)
         }
 
@@ -709,45 +566,34 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, 18, 0, 0) }
             setOnClickListener {
-                val testUrl = normalizeBaseUrl(urlInput.text.toString())
+                val testUrl = VNotePrefs.normalizeBaseUrl(urlInput.text.toString())
                 val testKey = keyInput.text.toString().replace(Regex("\\s+"), "")
-                if (!isNetworkConnected()) {
-                    testResultView.text = "▶ 실패: 인터넷 연결이 끊겨 있습니다."
-                    return@setOnClickListener
-                }
-                if (testKey.isEmpty()) {
-                    testResultView.text = "▶ 실패: API Key를 먼저 입력하세요."
-                    return@setOnClickListener
-                }
+                val previouslySelected = modelSpinner.selectedItem?.toString()
+                    ?: VNotePrefs.getModel(this@MainActivity)
 
                 isEnabled = false
                 testResultView.text = "▶ 연결 확인 및 모델 목록 불러오는 중..."
-                val previouslySelected = modelSpinner.selectedItem?.toString() ?: getSavedModel()
+                engine.testAndFetchModels(testUrl, testKey) { fetchResult ->
+                    if (isFinishing || isDestroyed) return@testAndFetchModels
+                    isEnabled = true
+                    testResultView.text = fetchResult.message
+                    if (fetchResult.models.isNotEmpty()) {
+                        availableModels.clear()
+                        availableModels.addAll(fetchResult.models)
+                        modelAdapter.notifyDataSetChanged()
 
-                Thread {
-                    val fetchResult = fetchAvailableModels(testUrl, testKey)
-                    runOnUiThread {
-                        isEnabled = true
-                        testResultView.text = fetchResult.message
-                        if (fetchResult.models.isNotEmpty()) {
-                            availableModels.clear()
-                            availableModels.addAll(fetchResult.models)
-                            modelAdapter.notifyDataSetChanged()
-
-                            val preferredIndex = when {
-                                availableModels.contains(previouslySelected) -> availableModels.indexOf(previouslySelected)
-                                availableModels.contains("whisper-large-v3-turbo") -> availableModels.indexOf("whisper-large-v3-turbo")
-                                availableModels.contains("whisper-1") -> availableModels.indexOf("whisper-1")
-                                else -> 0
-                            }
-                            modelSpinner.setSelection(preferredIndex)
+                        val preferredIndex = when {
+                            availableModels.contains(previouslySelected) -> availableModels.indexOf(previouslySelected)
+                            availableModels.contains(VNotePrefs.DEFAULT_MODEL) -> availableModels.indexOf(VNotePrefs.DEFAULT_MODEL)
+                            availableModels.contains("whisper-1") -> availableModels.indexOf("whisper-1")
+                            else -> 0
                         }
+                        modelSpinner.setSelection(preferredIndex)
                     }
-                }.start()
+                }
             }
         }
 
-        // 언어 선택 드롭박스 (기본값: 한국어)
         val langLabel = TextView(this).apply {
             text = "\n음성인식 언어 선택 (기본값: 한국어)"
             setTextColor(Color.BLACK)
@@ -787,7 +633,7 @@ class MainActivity : Activity() {
             )
         }
 
-        val savedLang = getSavedLanguage()
+        val savedLang = VNotePrefs.getLanguage(this)
         val matchedLangIdx = langPresets.indexOfFirst { it.second == savedLang }
         if (matchedLangIdx >= 0) {
             langSpinner.setSelection(matchedLangIdx)
@@ -824,7 +670,7 @@ class MainActivity : Activity() {
 
         val statusSizeInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(formatSizeNumber(getSavedStatusFontSize()))
+            setText(formatSizeNumber(VNotePrefs.getStatusFontSize(this@MainActivity)))
             setTextColor(Color.BLACK)
             textSize = uiSize
             gravity = Gravity.CENTER
@@ -834,7 +680,7 @@ class MainActivity : Activity() {
 
         val bodySizeInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(formatSizeNumber(getSavedFontSize()))
+            setText(formatSizeNumber(VNotePrefs.getBodyFontSize(this@MainActivity)))
             setTextColor(Color.BLACK)
             textSize = uiSize
             gravity = Gravity.CENTER
@@ -844,7 +690,7 @@ class MainActivity : Activity() {
 
         val buttonSizeInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(formatSizeNumber(getSavedButtonFontSize()))
+            setText(formatSizeNumber(VNotePrefs.getButtonFontSize(this@MainActivity)))
             setTextColor(Color.BLACK)
             textSize = uiSize
             gravity = Gravity.CENTER
@@ -882,7 +728,7 @@ class MainActivity : Activity() {
         val bodySizeRow = createSizeInputRow("2. 본문 글씨 크기", bodySizeInput)
         val buttonSizeRow = createSizeInputRow("3. 버튼/설정 글씨 크기", buttonSizeInput)
 
-        var pendingKeyCode = getSavedAutoSaveKey()
+        var pendingKeyCode = VNotePrefs.getAutoSaveKey(this)
 
         val keyMapRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -932,11 +778,11 @@ class MainActivity : Activity() {
         keyMapRow.addView(captureKeyBtn)
 
         savePageBtn.setOnClickListener {
-            val newUrl = normalizeBaseUrl(urlInput.text.toString())
+            val newUrl = VNotePrefs.normalizeBaseUrl(urlInput.text.toString())
             val newKey = keyInput.text.toString().replace(Regex("\\s+"), "")
-            val newModel = (modelSpinner.selectedItem?.toString() ?: getSavedModel())
+            val newModel = (modelSpinner.selectedItem?.toString() ?: VNotePrefs.getModel(this))
                 .trim()
-                .ifEmpty { "whisper-large-v3-turbo" }
+                .ifEmpty { VNotePrefs.DEFAULT_MODEL }
 
             val selectedLangCode = langPresets[langSpinner.selectedItemPosition].second
             val newLanguage = if (selectedLangCode == "__custom__") {
@@ -949,22 +795,23 @@ class MainActivity : Activity() {
             val newBodySize = (bodySizeInput.text.toString().trim().toFloatOrNull() ?: 18f).coerceIn(10f, 50f)
             val newButtonSize = (buttonSizeInput.text.toString().trim().toFloatOrNull() ?: 13.5f).coerceIn(8f, 36f)
 
-            getSharedPreferences("stt_prefs", Context.MODE_PRIVATE).edit()
-                .putString("api_base_url", newUrl)
-                .putString("groq_api_key", newKey)
-                .putString("groq_model", newModel)
-                .putString("cached_models_list", availableModels.joinToString("\n"))
-                .putString("stt_language", newLanguage)
-                .putFloat("status_font_size", newStatusSize)
-                .putFloat("body_font_size", newBodySize)
-                .putFloat("button_font_size", newButtonSize)
-                .putInt("auto_save_key_code", pendingKeyCode)
-                .apply()
+            VNotePrefs.saveSettings(
+                context = this,
+                baseUrl = newUrl,
+                apiKey = newKey,
+                model = newModel,
+                models = availableModels,
+                language = newLanguage,
+                statusSize = newStatusSize,
+                bodySize = newBodySize,
+                buttonSize = newButtonSize,
+                autoSaveKeyCode = pendingKeyCode
+            )
 
             refreshMainPageUI()
             closeSettingsPage()
-            if (wavRecorder?.isRecording != true && !isProcessing) {
-                prepareInitialState()
+            if (!engine.isBusyOrRecording()) {
+                engine.prepareInitialState()
             }
         }
 
@@ -1002,363 +849,17 @@ class MainActivity : Activity() {
         settingsPageLayout.visibility = View.VISIBLE
     }
 
-    private data class ModelFetchResult(
-        val models: List<String>,
-        val message: String
-    )
-
-    private fun isAudioModelId(id: String): Boolean {
-        val lower = id.lowercase(Locale.ROOT)
-        return lower.contains("whisper") ||
-            lower.contains("transcribe") ||
-            lower.contains("stt") ||
-            lower.contains("asr") ||
-            lower.contains("audio")
-    }
-
-    private fun fetchAvailableModels(baseUrl: String, apiKey: String): ModelFetchResult {
-        return try {
-            val url = URL(baseUrl + "models")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10000
-                readTimeout = 10000
-                setRequestProperty("Authorization", "Bearer $apiKey")
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { BufferedReader(InputStreamReader(it, "UTF-8")).use { r -> r.readText() } } ?: ""
-
-            when (code) {
-                200 -> {
-                    val dataArray = JSONObject(body).optJSONArray("data")
-                    val rawIds = mutableListOf<String>()
-                    if (dataArray != null) {
-                        for (i in 0 until dataArray.length()) {
-                            val id = dataArray.optJSONObject(i)?.optString("id", "")?.trim() ?: ""
-                            if (id.isNotEmpty()) rawIds.add(id)
-                        }
-                    }
-                    val distinctIds = rawIds.distinct()
-                    val audioModels = distinctIds.filter { isAudioModelId(it) }.sorted()
-                    val otherModels = distinctIds.filterNot { isAudioModelId(it) }.sorted()
-                    val sorted = audioModels + otherModels
-
-                    if (sorted.isEmpty()) {
-                        ModelFetchResult(emptyList(), "▶ 실패: 사용 가능한 모델 목록이 비어 있습니다.")
-                    } else {
-                        ModelFetchResult(sorted, "▶ 연결 성공! 사용 가능한 모델 ${sorted.size}개를 불러왔습니다.")
-                    }
-                }
-                401 -> ModelFetchResult(emptyList(), "▶ 실패: API 키가 유효하지 않음 (401)")
-                404 -> ModelFetchResult(emptyList(), "▶ 실패: 서버 주소(URL)를 찾을 수 없음 (404)")
-                else -> ModelFetchResult(emptyList(), "▶ 실패: 서버 응답 오류 (HTTP $code)")
-            }
-        } catch (e: Exception) {
-            ModelFetchResult(emptyList(), "▶ 실패: 네트워크/서버 오류 (${e.message})")
-        }
-    }
-
-    private fun verifyApiKeyAndModel(baseUrl: String, apiKey: String, modelName: String): Boolean {
-        return try {
-            val url = URL(baseUrl + "models/" + modelName)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10000
-                readTimeout = 10000
-                setRequestProperty("Authorization", "Bearer $apiKey")
-            }
-            val code = conn.responseCode
-            if (code == 200) {
-                true
-            } else if (code == 404) {
-                val listResult = fetchAvailableModels(baseUrl, apiKey)
-                listResult.models.contains(modelName)
-            } else {
-                false
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            prepareInitialState()
+            engine.prepareInitialState()
         } else {
-            updateStatus("연결상태확인", isError = true)
-            handler.removeCallbacks(netWatchRunnable)
-            handler.postDelayed(netWatchRunnable, 3000)
-        }
-    }
-
-    private fun prepareInitialState() {
-        if (wavRecorder?.isRecording == true || isProcessing) return
-        handler.removeCallbacks(netWatchRunnable)
-        attemptStartWhenReady()
-    }
-
-    // 앱 시작 시 연결/권한/모델을 확인하고 정상일 때만 '준비완료(대기)' 상태로 전환한다.
-    private fun attemptStartWhenReady() {
-        if (wavRecorder?.isRecording == true || isProcessing || isStartupCheckInProgress) return
-
-        val hasRecordPermission = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val apiKey = getSavedApiKey()
-        if (!hasRecordPermission || !isNetworkConnected() || apiKey.isEmpty()) {
-            updateStatus("연결상태확인", isError = true)
-            handler.removeCallbacks(netWatchRunnable)
-            handler.postDelayed(netWatchRunnable, 3000)
-            return
-        }
-
-        isStartupCheckInProgress = true
-        updateStatus("연결상태확인", isError = true)
-        val baseUrl = getSavedBaseUrl()
-        val modelName = getSavedModel()
-
-        Thread {
-            val isReady = verifyApiKeyAndModel(baseUrl, apiKey, modelName)
-            runOnUiThread {
-                isStartupCheckInProgress = false
-                if (wavRecorder?.isRecording == true || isProcessing || isFinishing) return@runOnUiThread
-
-                if (isReady) {
-                    handler.removeCallbacks(netWatchRunnable)
-                    updateStatus("준비완료", isError = false)
-                } else {
-                    updateStatus("연결상태확인", isError = true)
-                    handler.removeCallbacks(netWatchRunnable)
-                    handler.postDelayed(netWatchRunnable, 5000)
-                }
-            }
-        }.start()
-    }
-
-    private fun startRecording() {
-        if (wavRecorder?.isRecording == true) return
-        val file = File(cacheDir, "voice_record.wav")
-        audioFile = file
-        hasPendingAudio = false
-        val rec = WavRecorder(file)
-        if (rec.start()) {
-            wavRecorder = rec
-            updateStatus("녹음중..")
-            handler.removeCallbacks(autoTimeoutRunnable)
-            handler.postDelayed(autoTimeoutRunnable, maxRecordMs)
-        } else {
-            updateStatus("연결상태확인", isError = true)
-            handler.removeCallbacks(netWatchRunnable)
-            handler.postDelayed(netWatchRunnable, 3000)
-        }
-    }
-
-    private fun resetAppToInitial() {
-        if (isProcessing) {
-            Toast.makeText(this, "전송 중에는 지울 수 없습니다.", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        receivedText = ""
-        resultEdit.setText("")
-        resultEdit.visibility = View.GONE
-
-        if (wavRecorder?.isRecording == true) {
-            updateStatus("녹음중..")
-        } else {
-            // 녹음 중이 아닐 때는 미전송 임시 파일 상태를 초기화해 Auto 버튼으로 새 녹음을 시작할 수 있게 함
-            hasPendingAudio = false
-            audioFile?.delete()
-            audioFile = null
-            checkReadyState()
-        }
-    }
-
-    private fun processAudio(autoClose: Boolean) {
-        if (isProcessing) return
-
-        if (wavRecorder?.isRecording == true) {
-            handler.removeCallbacks(autoTimeoutRunnable)
-            wavRecorder?.stop()
-            wavRecorder = null
-            hasPendingAudio = true
-        }
-
-        val file = audioFile
-        if (!hasPendingAudio || file == null || !file.exists() || file.length() < 500) {
-            hasPendingAudio = false
-            updateStatus("녹음파일 없음", isError = true)
-            return
-        }
-
-        if (!isNetworkConnected()) {
-            updateStatus("연결확인", isError = true)
-            return
-        }
-
-        val apiKey = getSavedApiKey()
-        if (apiKey.isEmpty()) {
-            updateStatus("API 입력 확인", isError = true)
-            return
-        }
-
-        isProcessing = true
-        updateStatus("전송중..")
-        val baseUrl = getSavedBaseUrl()
-        val modelName = getSavedModel()
-        val language = getSavedLanguage()
-
-        Thread {
-            try {
-                val rawText = uploadToWhisperApi(baseUrl, file, apiKey, modelName, language)
-                val formattedText = formatSentencesWithDoubleSpace(rawText)
-                runOnUiThread {
-                    isProcessing = false
-                    if (formattedText.isNotEmpty()) {
-                        hasPendingAudio = false
-                        receivedText = formattedText
-
-                        if (autoClose) {
-                            resultEdit.setText("")
-                            resultEdit.visibility = View.GONE
-                            saveTextAndExit(formattedText)
-                        } else {
-                            file.delete()
-                            audioFile = null
-                            resultEdit.setText(formattedText)
-                            resultEdit.visibility = View.VISIBLE
-                            updateStatus("수신 완료!")
-                        }
-                    } else {
-                        hasPendingAudio = false
-                        file.delete()
-                        audioFile = null
-                        updateStatus("내용없음", isError = true)
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    isProcessing = false
-                    if (!isNetworkConnected()) {
-                        updateStatus("연결확인", isError = true)
-                    } else {
-                        updateStatus("전송실패 (${e.message})", isError = true)
-                    }
-                }
-            }
-        }.start()
-    }
-
-    private fun getPromptForLanguage(language: String): String {
-        return when (language.lowercase(Locale.ROOT)) {
-            "ko" -> "안녕하세요. 오늘 할 일을 말씀드리겠습니다. 문장이 끝날 때마다 마침표를 찍어주세요."
-            "en" -> "Hello. Please transcribe accurately and punctuate each sentence properly."
-            "ja" -> "こんにちは。今日やることをお話しします。文末には句点をつけてください。"
-            "zh" -> "你好。请准确转录并加上标点符号。"
-            else -> ""
-        }
-    }
-
-    private fun uploadToWhisperApi(
-        baseUrl: String,
-        file: File,
-        apiKey: String,
-        modelName: String,
-        language: String
-    ): String {
-        val boundary = "----VNoteBoundary" + System.currentTimeMillis()
-        val promptText = getPromptForLanguage(language)
-        val url = URL(baseUrl + "audio/transcriptions")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            doInput = true
-            useCaches = false
-            connectTimeout = 15000
-            readTimeout = 30000
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-
-        DataOutputStream(conn.outputStream).use { out ->
-            out.writeBytes("--$boundary\r\n")
-            out.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
-            out.writeBytes("$modelName\r\n")
-
-            if (language.isNotEmpty()) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"language\"\r\n\r\n")
-                out.writeBytes("$language\r\n")
-            }
-
-            if (promptText.isNotEmpty()) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n")
-                out.write((promptText + "\r\n").toByteArray(Charsets.UTF_8))
-            }
-
-            out.writeBytes("--$boundary\r\n")
-            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n")
-            out.writeBytes("Content-Type: audio/wav\r\n\r\n")
-
-            FileInputStream(file).use { fis ->
-                val buf = ByteArray(4096)
-                var len: Int
-                while (fis.read(buf).also { len = it } != -1) {
-                    out.write(buf, 0, len)
-                }
-            }
-            out.writeBytes("\r\n--$boundary--\r\n")
-            out.flush()
-        }
-
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val response = BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
-        if (code !in 200..299) {
-            throw RuntimeException("HTTP $code")
-        }
-        val resultText = JSONObject(response).optString("text", "").trim()
-        return if (promptText.isNotEmpty() && resultText == promptText) "" else resultText
-    }
-
-    private fun formatSentencesWithDoubleSpace(raw: String): String {
-        if (raw.isEmpty()) return ""
-        return raw.replace(Regex("([.!?])\\s+"), "$1  ").trim()
-    }
-
-    private fun saveTextAndExit(text: String) {
-        try {
-            val firstTwoWords = text.trim()
-                .split(Regex("\\s+"))
-                .take(2)
-                .joinToString("")
-            val cleanChars = firstTwoWords.filter { it.isLetterOrDigit() }
-            val keyword = cleanChars.take(10).ifEmpty { "메모" }
-
-            val dateStr = SimpleDateFormat("yyMMdd", Locale.getDefault()).format(Date())
-            val dir = File(Environment.getExternalStorageDirectory(), "V-Note")
-            if (!dir.exists()) dir.mkdirs()
-
-            val baseName = "vnote" + dateStr + "_" + keyword
-            var targetFile = File(dir, "$baseName.txt")
-            var index = 1
-            while (targetFile.exists()) {
-                targetFile = File(dir, "${baseName}_$index.txt")
-                index++
-            }
-
-            targetFile.writeText(text + "\n")
-            audioFile?.delete()
-            audioFile = null
-            Toast.makeText(this, "저장됨: " + targetFile.name, Toast.LENGTH_SHORT).show()
-            finishAndRemoveTask()
-        } catch (_: Exception) {
-            updateStatus("기타오류", isError = true)
+            engine.onAudioPermissionDenied()
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (engine.isExiting) return true
         if (settingsPageLayout.visibility == View.VISIBLE) {
             if (isCapturingKey && event.action == KeyEvent.ACTION_DOWN) {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -1370,24 +871,24 @@ class MainActivity : Activity() {
             return super.dispatchKeyEvent(event)
         }
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == getSavedAutoSaveKey()) {
-            handleAutoButton()
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == VNotePrefs.getAutoSaveKey(this)) {
+            engine.handleAutoAction()
             return true
         }
         return super.dispatchKeyEvent(event)
     }
 
     override fun onBackPressed() {
+        if (engine.isExiting) return
         if (settingsPageLayout.visibility == View.VISIBLE) {
             closeSettingsPage()
         } else {
-            super.onBackPressed()
+            engine.exitWithoutSaving(removeTask = false)
         }
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        wavRecorder?.stop()
+        engine.destroy()
         super.onDestroy()
     }
 }
