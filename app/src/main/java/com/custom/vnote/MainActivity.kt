@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Bundle
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
@@ -368,6 +369,20 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         }
     }
 
+    private fun createEinkUnderlineDrawable(): LayerDrawable {
+        val scale = VNotePrefs.getButtonFontSize(this) / 13.5f
+        val strokeWidthPx = max(1, (2f * scale).roundToInt())
+        val lineLayer = GradientDrawable().apply {
+            setColor(Color.BLACK)
+        }
+        val fillLayer = GradientDrawable().apply {
+            setColor(Color.WHITE)
+        }
+        return LayerDrawable(arrayOf(lineLayer, fillLayer)).apply {
+            setLayerInset(1, 0, 0, 0, strokeWidthPx)
+        }
+    }
+
     private fun formatKeyName(keyCode: Int): String {
         return KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")
     }
@@ -560,12 +575,12 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             textSize = uiSize
             isSingleLine = true
             isEnabled = false
-            background = createEinkBoxDrawable()
-            setPadding(16, 12, 16, 12)
+            background = createEinkUnderlineDrawable()
+            setPadding(8, 12, 8, 12)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 10, 0, 0) }
+            ).apply { setMargins(0, 6, 0, 4) }
         }
 
         val modelSpinner = Spinner(this).apply {
