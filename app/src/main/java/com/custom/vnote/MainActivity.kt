@@ -538,14 +538,34 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             setPadding(0, 10, 0, 14)
         }
 
-        val availableModels = VNotePrefs.getModelList(this).toMutableList()
-        val modelAdapter = createEinkSpinnerAdapter(availableModels, uiSize)
+        val customModelLabel = "직접 기입"
+        val availableModels = VNotePrefs.getModelList(this)
+            .filter { it != customModelLabel }
+            .toMutableList()
+        val spinnerModels = (availableModels + customModelLabel).toMutableList()
+        val modelAdapter = createEinkSpinnerAdapter(spinnerModels, uiSize)
 
         val modelLabel = TextView(this).apply {
             text = "음성인식 모델 선택"
             setTextColor(Color.BLACK)
             textSize = uiSize
             setPadding(0, 6, 0, 6)
+        }
+
+        val savedModel = VNotePrefs.getModel(this)
+        val customModelInput = EditText(this).apply {
+            hint = "직접 기입할 모델명을 입력하세요"
+            setText(savedModel)
+            setTextColor(Color.BLACK)
+            textSize = uiSize
+            isSingleLine = true
+            isEnabled = false
+            background = createEinkBoxDrawable()
+            setPadding(16, 12, 16, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 10, 0, 0) }
         }
 
         val modelSpinner = Spinner(this).apply {
@@ -556,8 +576,44 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            val savedIndex = availableModels.indexOf(VNotePrefs.getModel(this@MainActivity))
-            if (savedIndex >= 0) setSelection(savedIndex)
+            val savedIndex = availableModels.indexOf(savedModel)
+            if (savedIndex >= 0) {
+                setSelection(savedIndex)
+                customModelInput.setText(savedModel)
+                customModelInput.isEnabled = false
+            } else {
+                setSelection(spinnerModels.lastIndex)
+                customModelInput.setText(savedModel)
+                customModelInput.isEnabled = true
+            }
+        }
+
+        var isModelSpinnerReady = false
+        modelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selected = spinnerModels.getOrNull(position) ?: return
+                if (!isModelSpinnerReady) {
+                    isModelSpinnerReady = true
+                    if (selected == customModelLabel) {
+                        customModelInput.isEnabled = true
+                    } else {
+                        customModelInput.setText(selected)
+                        customModelInput.isEnabled = false
+                    }
+                    return
+                }
+
+                if (selected == customModelLabel) {
+                    customModelInput.isEnabled = true
+                    customModelInput.setText("")
+                    customModelInput.requestFocus()
+                } else {
+                    customModelInput.setText(selected)
+                    customModelInput.isEnabled = false
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
         val loadAndTestBtn = createEinkButton("모델 불러오기 & 연결테스트", uiSize, 20, 12).apply {
@@ -568,8 +624,11 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             setOnClickListener {
                 val testUrl = VNotePrefs.normalizeBaseUrl(urlInput.text.toString())
                 val testKey = keyInput.text.toString().replace(Regex("\\s+"), "")
-                val previouslySelected = modelSpinner.selectedItem?.toString()
-                    ?: VNotePrefs.getModel(this@MainActivity)
+                val previouslySelected = if (modelSpinner.selectedItem?.toString() == customModelLabel) {
+                    customModelInput.text.toString().trim()
+                } else {
+                    modelSpinner.selectedItem?.toString() ?: VNotePrefs.getModel(this@MainActivity)
+                }
 
                 isEnabled = false
                 testResultView.text = "▶ 연결 확인 및 모델 목록 불러오는 중..."
@@ -579,7 +638,10 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                     testResultView.text = fetchResult.message
                     if (fetchResult.models.isNotEmpty()) {
                         availableModels.clear()
-                        availableModels.addAll(fetchResult.models)
+                        availableModels.addAll(fetchResult.models.filter { it != customModelLabel })
+                        spinnerModels.clear()
+                        spinnerModels.addAll(availableModels)
+                        spinnerModels.add(customModelLabel)
                         modelAdapter.notifyDataSetChanged()
 
                         val preferredIndex = when {
@@ -589,6 +651,13 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                             else -> 0
                         }
                         modelSpinner.setSelection(preferredIndex)
+                        val chosen = spinnerModels.getOrNull(preferredIndex) ?: customModelLabel
+                        if (chosen == customModelLabel) {
+                            customModelInput.isEnabled = true
+                        } else {
+                            customModelInput.setText(chosen)
+                            customModelInput.isEnabled = false
+                        }
                     }
                 }
             }
@@ -756,6 +825,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             setOnClickListener {
                 urlInput.clearFocus()
                 keyInput.clearFocus()
+                customModelInput.clearFocus()
                 customLangInput.clearFocus()
                 statusSizeInput.clearFocus()
                 bodySizeInput.clearFocus()
@@ -780,9 +850,18 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         savePageBtn.setOnClickListener {
             val newUrl = VNotePrefs.normalizeBaseUrl(urlInput.text.toString())
             val newKey = keyInput.text.toString().replace(Regex("\\s+"), "")
-            val newModel = (modelSpinner.selectedItem?.toString() ?: VNotePrefs.getModel(this))
-                .trim()
-                .ifEmpty { VNotePrefs.DEFAULT_MODEL }
+            val selectedModelItem = modelSpinner.selectedItem?.toString() ?: ""
+            val newModel = if (selectedModelItem == customModelLabel) {
+                val typed = customModelInput.text.toString().trim()
+                if (typed.isEmpty()) {
+                    Toast.makeText(this, "직접 기입할 모델명을 입력하세요.", Toast.LENGTH_SHORT).show()
+                    customModelInput.requestFocus()
+                    return@setOnClickListener
+                }
+                typed
+            } else {
+                selectedModelItem.trim().ifEmpty { VNotePrefs.DEFAULT_MODEL }
+            }
 
             val selectedLangCode = langPresets[langSpinner.selectedItemPosition].second
             val newLanguage = if (selectedLangCode == "__custom__") {
@@ -823,6 +902,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         container.addView(testResultView)
         container.addView(modelLabel)
         container.addView(modelSpinner)
+        container.addView(customModelInput)
         container.addView(langLabel)
         container.addView(langSpinner)
         container.addView(customLangInput)
