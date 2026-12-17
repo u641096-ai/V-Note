@@ -140,9 +140,9 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         val lang = VNotePrefs.getLanguage(this)
         val langDisplay = if (lang.isEmpty()) "auto" else lang
         return if (VNotePrefs.isInternalStt(this)) {
-            "Model: 내부 STT ($langDisplay)"
+            "내부 STT ($langDisplay)"
         } else {
-            "Model: ${VNotePrefs.getModel(this)} ($langDisplay)"
+            "외부 STT | ${VNotePrefs.getModel(this)} ($langDisplay)"
         }
     }
 
@@ -330,7 +330,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             statusView.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD))
             statusView.textSize = baseStatusSize + 2f
         } else {
-            statusView.text = "[ $message ]"
+            statusView.text = message
             statusView.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
             statusView.textSize = baseStatusSize
         }
@@ -989,9 +989,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
 
             refreshMainPageUI()
             closeSettingsPage()
-            if (!engine.isBusyOrRecording()) {
-                engine.prepareInitialState()
-            }
+            engine.onSettingsSaved()
         }
 
         container.addView(sttModeRow)
