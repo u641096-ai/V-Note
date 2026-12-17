@@ -99,8 +99,16 @@ class VNoteEngine(
         }
     }
 
+    private fun readyStatusText(isInternal: Boolean): String {
+        return if (isInternal) "(내부 stt) 준비완료" else "(외부 stt) 준비완료"
+    }
+
     private fun recordingStatusText(isInternal: Boolean): String {
         return if (isInternal) "(내부 stt)녹음중.." else "(외부 stt)녹음중.."
+    }
+
+    private fun completeStatusText(isInternal: Boolean): String {
+        return if (isInternal) "(내부 stt)수신 완료!" else "(외부 stt)수신 완료!"
     }
 
     fun playStartupChime() {
@@ -121,6 +129,16 @@ class VNoteEngine(
         attemptStartWhenReady()
     }
 
+    fun onSettingsSaved() {
+        if (isBusyOrRecording() || isDestroyed) return
+        hasPendingAudio = false
+        audioFile?.delete()
+        audioFile = null
+        isStartupCheckInProgress = false
+        mainHandler.removeCallbacks(netWatchRunnable)
+        attemptStartWhenReady()
+    }
+
     fun onAudioPermissionDenied() {
         listener.onStatusChanged("연결상태확인", isError = true)
         mainHandler.removeCallbacks(netWatchRunnable)
@@ -136,7 +154,7 @@ class VNoteEngine(
                 listener.onStatusChanged("연결상태확인", isError = true)
                 return false
             }
-            listener.onStatusChanged("준비완료", isError = false)
+            listener.onStatusChanged(readyStatusText(isInternal = true), isError = false)
             return true
         }
 
@@ -144,7 +162,7 @@ class VNoteEngine(
             listener.onStatusChanged("연결상태확인", isError = true)
             return false
         }
-        listener.onStatusChanged("준비완료", isError = false)
+        listener.onStatusChanged(readyStatusText(isInternal = false), isError = false)
         return true
     }
 
@@ -159,7 +177,7 @@ class VNoteEngine(
                 mainHandler.postDelayed(netWatchRunnable, 3000)
             } else {
                 mainHandler.removeCallbacks(netWatchRunnable)
-                listener.onStatusChanged("준비완료", isError = false)
+                listener.onStatusChanged(readyStatusText(isInternal = true), isError = false)
             }
             return
         }
@@ -181,11 +199,11 @@ class VNoteEngine(
             val isReady = VNoteApi.verifyApiKeyAndModel(baseUrl, apiKey, modelName)
             mainHandler.post {
                 isStartupCheckInProgress = false
-                if (isBusyOrRecording() || isDestroyed) return@post
+                if (isBusyOrRecording() || isDestroyed || VNotePrefs.isInternalStt(context)) return@post
 
                 if (isReady) {
                     mainHandler.removeCallbacks(netWatchRunnable)
-                    listener.onStatusChanged("준비완료", isError = false)
+                    listener.onStatusChanged(readyStatusText(isInternal = false), isError = false)
                 } else {
                     listener.onStatusChanged("연결상태확인", isError = true)
                     mainHandler.removeCallbacks(netWatchRunnable)
@@ -198,8 +216,15 @@ class VNoteEngine(
     fun handleAutoAction() {
         if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
 
-        if (isInternalListening) {
-            stopInternalSttAndFinalize(autoClose = true)
+        if (VNotePrefs.isInternalStt(context)) {
+            if (isInternalListening) {
+                stopInternalSttAndFinalize(autoClose = true)
+            } else {
+                if (!checkReadyState()) return
+                listener.onResultTextChanged("", visible = false)
+                hasPendingAudio = false
+                startInternalStt(showLiveText = false)
+            }
             return
         }
 
@@ -209,28 +234,33 @@ class VNoteEngine(
             if (!checkReadyState()) return
             listener.onResultTextChanged("", visible = false)
             hasPendingAudio = false
-            if (VNotePrefs.isInternalStt(context)) {
-                startInternalStt(showLiveText = false)
-            } else {
-                startRecording()
-            }
+            startRecording()
         }
     }
 
     fun handleRecordOnlyAction() {
         if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
-        if (wavRecorder?.isRecording == true || isInternalListening) {
+
+        if (VNotePrefs.isInternalStt(context)) {
+            if (isInternalListening) {
+                listener.onToast("이미 녹음 중입니다.")
+                return
+            }
+            if (!checkReadyState()) return
+            listener.onResultTextChanged("", visible = false)
+            hasPendingAudio = false
+            startInternalStt(showLiveText = true)
+            return
+        }
+
+        if (wavRecorder?.isRecording == true) {
             listener.onToast("이미 녹음 중입니다.")
             return
         }
         if (!checkReadyState()) return
         listener.onResultTextChanged("", visible = false)
         hasPendingAudio = false
-        if (VNotePrefs.isInternalStt(context)) {
-            startInternalStt(showLiveText = true)
-        } else {
-            startRecording()
-        }
+        startRecording()
     }
 
     fun handleSaveAndClose(currentBoxText: String) {
@@ -541,7 +571,7 @@ class VNoteEngine(
         } else {
             if (finalText.isNotEmpty()) {
                 listener.onResultTextChanged(finalText, visible = true)
-                listener.onStatusChanged("수신 완료!", isError = false)
+                listener.onStatusChanged(completeStatusText(isInternal = true), isError = false)
             } else {
                 showNoSpeechState()
             }
@@ -602,8 +632,12 @@ class VNoteEngine(
     fun processAudio(autoClose: Boolean) {
         if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
 
-        if (isInternalListening) {
-            stopInternalSttAndFinalize(autoClose = autoClose)
+        if (VNotePrefs.isInternalStt(context)) {
+            if (isInternalListening) {
+                stopInternalSttAndFinalize(autoClose = autoClose)
+            } else {
+                listener.onStatusChanged("녹음내용 없음", isError = true)
+            }
             return
         }
 
@@ -644,7 +678,7 @@ class VNoteEngine(
         }
 
         isProcessing = true
-        listener.onStatusChanged("전송중..", isError = false)
+        listener.onStatusChanged("(외부 stt)전송중..", isError = false)
         val baseUrl = VNotePrefs.getBaseUrl(context)
         val modelName = VNotePrefs.getModel(context)
         val language = VNotePrefs.getLanguage(context)
@@ -665,7 +699,7 @@ class VNoteEngine(
                             file.delete()
                             audioFile = null
                             listener.onResultTextChanged(formattedText, visible = true)
-                            listener.onStatusChanged("수신 완료!", isError = false)
+                            listener.onStatusChanged(completeStatusText(isInternal = false), isError = false)
                         }
                     } else {
                         showNoSpeechState()
@@ -862,7 +896,7 @@ object VNotePrefs {
             .putFloat("body_font_size", bodySize)
             .putFloat("button_font_size", buttonSize)
             .putInt("auto_save_key_code", autoSaveKeyCode)
-            .apply()
+            .commit()
     }
 }
 
