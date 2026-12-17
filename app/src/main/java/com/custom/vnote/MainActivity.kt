@@ -139,7 +139,11 @@ class MainActivity : Activity(), VNoteEngine.Listener {
     private fun formatMainModelLabel(): String {
         val lang = VNotePrefs.getLanguage(this)
         val langDisplay = if (lang.isEmpty()) "auto" else lang
-        return "Model: ${VNotePrefs.getModel(this)} ($langDisplay)"
+        return if (VNotePrefs.isInternalStt(this)) {
+            "Model: 내부 STT ($langDisplay)"
+        } else {
+            "Model: ${VNotePrefs.getModel(this)} ($langDisplay)"
+        }
     }
 
     private fun buildMainPageLayout(): LinearLayout {
@@ -481,6 +485,71 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             setPadding(8, 4, 8, 24)
         }
 
+        // --------------------------------------------------------------------
+        // 최상단 STT 방식 선택 ('◉내부 stt' / '○외부 stt ai')
+        // --------------------------------------------------------------------
+        var pendingUseInternalStt = VNotePrefs.isInternalStt(this)
+
+        val sttModeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 18) }
+        }
+
+        val internalSttBtn = createEinkButton("", uiSize, 10, 10).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setSingleLine(true)
+        }
+
+        val externalSttBtn = createEinkButton("", uiSize, 10, 10).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setSingleLine(true)
+        }
+
+        val externalSttSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun updateSttModeUI() {
+            if (pendingUseInternalStt) {
+                internalSttBtn.text = "◉내부 stt"
+                internalSttBtn.setTypeface(null, Typeface.BOLD)
+                externalSttBtn.text = "○외부 stt ai"
+                externalSttBtn.setTypeface(null, Typeface.NORMAL)
+                externalSttSection.visibility = View.GONE
+            } else {
+                internalSttBtn.text = "○내부 stt"
+                internalSttBtn.setTypeface(null, Typeface.NORMAL)
+                externalSttBtn.text = "◉외부 stt ai"
+                externalSttBtn.setTypeface(null, Typeface.BOLD)
+                externalSttSection.visibility = View.VISIBLE
+            }
+        }
+
+        internalSttBtn.setOnClickListener {
+            pendingUseInternalStt = true
+            updateSttModeUI()
+        }
+
+        externalSttBtn.setOnClickListener {
+            pendingUseInternalStt = false
+            updateSttModeUI()
+        }
+
+        sttModeRow.addView(internalSttBtn)
+        sttModeRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(12, 1) })
+        sttModeRow.addView(externalSttBtn)
+
+        // --------------------------------------------------------------------
+        // 외부 STT AI 전용 설정 영역
+        // --------------------------------------------------------------------
         val urlLabel = TextView(this).apply {
             text = "API 서버 주소 (Base URL)"
             setTextColor(Color.BLACK)
@@ -678,6 +747,21 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             }
         }
 
+        externalSttSection.addView(urlLabel)
+        externalSttSection.addView(urlRow)
+        externalSttSection.addView(keyLabel)
+        externalSttSection.addView(keyRow)
+        externalSttSection.addView(loadAndTestBtn)
+        externalSttSection.addView(testResultView)
+        externalSttSection.addView(modelLabel)
+        externalSttSection.addView(modelSpinner)
+        externalSttSection.addView(customModelInput)
+
+        updateSttModeUI()
+
+        // --------------------------------------------------------------------
+        // 공통 설정 영역 (언어, 글씨 크기, 하드웨어 키 매핑)
+        // --------------------------------------------------------------------
         val langLabel = TextView(this).apply {
             text = "\n음성인식 언어 선택 (기본값: 한국어)"
             setTextColor(Color.BLACK)
@@ -868,12 +952,12 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             val selectedModelItem = modelSpinner.selectedItem?.toString() ?: ""
             val newModel = if (selectedModelItem == customModelLabel) {
                 val typed = customModelInput.text.toString().trim()
-                if (typed.isEmpty()) {
+                if (!pendingUseInternalStt && typed.isEmpty()) {
                     Toast.makeText(this, "직접 기입할 모델명을 입력하세요.", Toast.LENGTH_SHORT).show()
                     customModelInput.requestFocus()
                     return@setOnClickListener
                 }
-                typed
+                typed.ifEmpty { VNotePrefs.getModel(this) }
             } else {
                 selectedModelItem.trim().ifEmpty { VNotePrefs.DEFAULT_MODEL }
             }
@@ -891,6 +975,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
 
             VNotePrefs.saveSettings(
                 context = this,
+                useInternalStt = pendingUseInternalStt,
                 baseUrl = newUrl,
                 apiKey = newKey,
                 model = newModel,
@@ -909,15 +994,8 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             }
         }
 
-        container.addView(urlLabel)
-        container.addView(urlRow)
-        container.addView(keyLabel)
-        container.addView(keyRow)
-        container.addView(loadAndTestBtn)
-        container.addView(testResultView)
-        container.addView(modelLabel)
-        container.addView(modelSpinner)
-        container.addView(customModelInput)
+        container.addView(sttModeRow)
+        container.addView(externalSttSection)
         container.addView(langLabel)
         container.addView(langSpinner)
         container.addView(customLangInput)
@@ -956,7 +1034,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (engine.isExiting) return true
         if (settingsPageLayout.visibility == View.VISIBLE) {
-            if (isCapturingKey && event.action == KeyEvent.ACTION_DOWN) {
+            if (isCapturingKey && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                     return super.dispatchKeyEvent(event)
                 }
@@ -966,7 +1044,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             return super.dispatchKeyEvent(event)
         }
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == VNotePrefs.getAutoSaveKey(this)) {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && event.keyCode == VNotePrefs.getAutoSaveKey(this)) {
             engine.handleAutoAction()
             return true
         }
