@@ -2,6 +2,7 @@ package com.custom.vnote
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -10,9 +11,13 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -55,19 +60,47 @@ class VNoteEngine(
     private var isStartupCheckInProgress = false
     private var isDestroyed = false
 
+    // 내부 STT(SpeechRecognizer) 상태
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isInternalListening = false
+    private var isInternalStopping = false
+    private var isInternalSessionActive = false
+    private var isInternalLiveDisplayEnabled = false
+    private var pendingInternalAutoClose = true
+    private val internalAccumulated = StringBuilder()
+    private var internalPartial = ""
+
     var isExiting = false
         private set
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val maxRecordMs = 10 * 60 * 1000L
-    private val autoTimeoutRunnable = Runnable { processAudio(autoClose = true) }
+    private val autoTimeoutRunnable = Runnable {
+        if (isInternalListening) {
+            stopInternalSttAndFinalize(autoClose = true)
+        } else {
+            processAudio(autoClose = true)
+        }
+    }
+
+    private val internalReconnectRunnable = Runnable {
+        startInternalListenSession()
+    }
+
+    private val internalStopTimeoutRunnable = Runnable {
+        completeInternalStop()
+    }
 
     private val netWatchRunnable = object : Runnable {
         override fun run() {
-            if (wavRecorder?.isRecording != true && !isProcessing && !isDestroyed && !isExiting) {
+            if (!isBusyOrRecording() && !isDestroyed) {
                 attemptStartWhenReady()
             }
         }
+    }
+
+    private fun recordingStatusText(isInternal: Boolean): String {
+        return if (isInternal) "(내부 stt)녹음중.." else "(외부 stt)녹음중.."
     }
 
     fun playStartupChime() {
@@ -75,7 +108,11 @@ class VNoteEngine(
     }
 
     fun isBusyOrRecording(): Boolean {
-        return wavRecorder?.isRecording == true || isProcessing || isExiting
+        return wavRecorder?.isRecording == true ||
+            isInternalListening ||
+            isInternalStopping ||
+            isProcessing ||
+            isExiting
     }
 
     fun prepareInitialState() {
@@ -91,8 +128,18 @@ class VNoteEngine(
     }
 
     fun checkReadyState(): Boolean {
-        if (wavRecorder?.isRecording == true || isProcessing) return true
+        if (wavRecorder?.isRecording == true || isInternalListening || isInternalStopping || isProcessing) return true
+
         val hasPerm = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (VNotePrefs.isInternalStt(context)) {
+            if (!hasPerm || !SpeechRecognizer.isRecognitionAvailable(context)) {
+                listener.onStatusChanged("연결상태확인", isError = true)
+                return false
+            }
+            listener.onStatusChanged("준비완료", isError = false)
+            return true
+        }
+
         if (!hasPerm || !VNoteApi.isNetworkConnected(context) || VNotePrefs.getApiKey(context).isEmpty()) {
             listener.onStatusChanged("연결상태확인", isError = true)
             return false
@@ -105,6 +152,18 @@ class VNoteEngine(
         if (isBusyOrRecording() || isStartupCheckInProgress || isDestroyed) return
 
         val hasRecordPermission = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (VNotePrefs.isInternalStt(context)) {
+            if (!hasRecordPermission || !SpeechRecognizer.isRecognitionAvailable(context)) {
+                listener.onStatusChanged("연결상태확인", isError = true)
+                mainHandler.removeCallbacks(netWatchRunnable)
+                mainHandler.postDelayed(netWatchRunnable, 3000)
+            } else {
+                mainHandler.removeCallbacks(netWatchRunnable)
+                listener.onStatusChanged("준비완료", isError = false)
+            }
+            return
+        }
+
         val apiKey = VNotePrefs.getApiKey(context)
         if (!hasRecordPermission || !VNoteApi.isNetworkConnected(context) || apiKey.isEmpty()) {
             listener.onStatusChanged("연결상태확인", isError = true)
@@ -137,7 +196,12 @@ class VNoteEngine(
     }
 
     fun handleAutoAction() {
-        if (isProcessing || isExiting || isDestroyed) return
+        if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
+
+        if (isInternalListening) {
+            stopInternalSttAndFinalize(autoClose = true)
+            return
+        }
 
         if (wavRecorder?.isRecording == true || (hasPendingAudio && audioFile?.exists() == true)) {
             processAudio(autoClose = true)
@@ -145,24 +209,37 @@ class VNoteEngine(
             if (!checkReadyState()) return
             listener.onResultTextChanged("", visible = false)
             hasPendingAudio = false
-            startRecording()
+            if (VNotePrefs.isInternalStt(context)) {
+                startInternalStt(showLiveText = false)
+            } else {
+                startRecording()
+            }
         }
     }
 
     fun handleRecordOnlyAction() {
-        if (isProcessing || isExiting || isDestroyed) return
-        if (wavRecorder?.isRecording == true) {
+        if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
+        if (wavRecorder?.isRecording == true || isInternalListening) {
             listener.onToast("이미 녹음 중입니다.")
             return
         }
         if (!checkReadyState()) return
         listener.onResultTextChanged("", visible = false)
         hasPendingAudio = false
-        startRecording()
+        if (VNotePrefs.isInternalStt(context)) {
+            startInternalStt(showLiveText = true)
+        } else {
+            startRecording()
+        }
     }
 
     fun handleSaveAndClose(currentBoxText: String) {
         if (isProcessing || isExiting || isDestroyed) return
+
+        var fallbackInternalText = ""
+        if (isInternalListening || isInternalStopping) {
+            fallbackInternalText = stopInternalSttImmediately()
+        }
 
         if (wavRecorder?.isRecording == true) {
             mainHandler.removeCallbacks(autoTimeoutRunnable)
@@ -170,7 +247,7 @@ class VNoteEngine(
             wavRecorder = null
         }
 
-        val trimmed = currentBoxText.trim()
+        val trimmed = currentBoxText.trim().ifEmpty { fallbackInternalText }
         if (trimmed.isNotEmpty() && trimmed != VNoteStorage.NO_SPEECH_TEXT) {
             hasPendingAudio = false
             saveTextAndExit(trimmed)
@@ -180,14 +257,17 @@ class VNoteEngine(
     }
 
     fun resetToInitial() {
-        if (isProcessing || isExiting || isDestroyed) {
+        if (isProcessing || isExiting || isDestroyed || isInternalStopping) {
             listener.onToast("전송 중에는 지울 수 없습니다.")
             return
         }
 
+        internalAccumulated.setLength(0)
+        internalPartial = ""
         listener.onResultTextChanged("", visible = false)
-        if (wavRecorder?.isRecording == true) {
-            listener.onStatusChanged("녹음중..", isError = false)
+
+        if (wavRecorder?.isRecording == true || isInternalListening) {
+            listener.onStatusChanged(recordingStatusText(isInternal = isInternalListening), isError = false)
         } else {
             hasPendingAudio = false
             audioFile?.delete()
@@ -196,6 +276,311 @@ class VNoteEngine(
         }
     }
 
+    // ========================================================================
+    // 내부 STT (SpeechRecognizer 연속 재연결 받아쓰기)
+    // ========================================================================
+    private fun startInternalStt(showLiveText: Boolean) {
+        if (isInternalListening || isInternalStopping || isExiting || isDestroyed) return
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            listener.onStatusChanged("연결상태확인", isError = true)
+            return
+        }
+
+        internalAccumulated.setLength(0)
+        internalPartial = ""
+        isInternalLiveDisplayEnabled = showLiveText
+        isInternalListening = true
+        isInternalStopping = false
+        isInternalSessionActive = false
+
+        listener.onStatusChanged(recordingStatusText(isInternal = true), isError = false)
+        mainHandler.removeCallbacks(autoTimeoutRunnable)
+        mainHandler.postDelayed(autoTimeoutRunnable, maxRecordMs)
+        mainHandler.removeCallbacks(internalReconnectRunnable)
+
+        startInternalListenSession()
+    }
+
+    private fun startInternalListenSession() {
+        if (!isInternalListening || isInternalStopping || isExiting || isDestroyed) return
+
+        try {
+            if (speechRecognizer == null) {
+                speechRecognizer = createSpeechRecognizerInstance()
+            }
+            val intent = buildSpeechRecognizerIntent()
+            isInternalSessionActive = true
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            isInternalSessionActive = false
+            scheduleInternalReconnect(delayMs = 500L, recreateRecognizer = true)
+        }
+    }
+
+    private fun createSpeechRecognizerInstance(): SpeechRecognizer {
+        return SpeechRecognizer.createSpeechRecognizer(context).apply {
+            val self = this
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (self !== speechRecognizer || !isInternalListening || isInternalStopping || isDestroyed) return
+                    isInternalSessionActive = true
+                    listener.onStatusChanged(recordingStatusText(isInternal = true), isError = false)
+                }
+
+                override fun onBeginningOfSpeech() {
+                    if (self !== speechRecognizer) return
+                    isInternalSessionActive = true
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {}
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {}
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (self !== speechRecognizer || !isInternalListening || isDestroyed) return
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim() ?: ""
+                    if (partial.isNotEmpty()) {
+                        internalPartial = partial
+                        if (isInternalLiveDisplayEnabled) {
+                            val combined = buildInternalCombinedText()
+                            if (combined.isNotEmpty()) {
+                                listener.onResultTextChanged(combined, visible = true)
+                            }
+                        }
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    if (self !== speechRecognizer || isDestroyed) return
+                    isInternalSessionActive = false
+
+                    val recognized = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim() ?: ""
+                    if (recognized.isNotEmpty()) {
+                        appendInternalFinalText(recognized)
+                    }
+                    internalPartial = ""
+
+                    if (isInternalLiveDisplayEnabled) {
+                        val combined = buildInternalCombinedText()
+                        if (combined.isNotEmpty()) {
+                            listener.onResultTextChanged(combined, visible = true)
+                        }
+                    }
+
+                    if (isInternalStopping) {
+                        completeInternalStop()
+                    } else if (isInternalListening) {
+                        scheduleInternalReconnect(delayMs = 150L, recreateRecognizer = false)
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    if (self !== speechRecognizer || isDestroyed) return
+                    isInternalSessionActive = false
+
+                    if (internalPartial.isNotEmpty()) {
+                        appendInternalFinalText(internalPartial)
+                        internalPartial = ""
+                        if (isInternalLiveDisplayEnabled) {
+                            val combined = buildInternalCombinedText()
+                            if (combined.isNotEmpty()) {
+                                listener.onResultTextChanged(combined, visible = true)
+                            }
+                        }
+                    }
+
+                    if (isInternalStopping) {
+                        completeInternalStop()
+                        return
+                    }
+                    if (!isInternalListening) return
+
+                    when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            stopInternalSttImmediately()
+                            listener.onStatusChanged("연결상태확인", isError = true)
+                        }
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            scheduleInternalReconnect(delayMs = 150L, recreateRecognizer = false)
+                        }
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                        SpeechRecognizer.ERROR_CLIENT -> {
+                            scheduleInternalReconnect(delayMs = 300L, recreateRecognizer = true)
+                        }
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                        SpeechRecognizer.ERROR_SERVER -> {
+                            scheduleInternalReconnect(delayMs = 1000L, recreateRecognizer = true)
+                        }
+                        else -> {
+                            scheduleInternalReconnect(delayMs = 400L, recreateRecognizer = true)
+                        }
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+    }
+
+    private fun buildSpeechRecognizerIntent(): Intent {
+        val lang = VNotePrefs.getLanguage(context)
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+            if (lang.isNotEmpty()) {
+                val mappedLang = mapToSpeechLocale(lang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, mappedLang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, mappedLang)
+            }
+        }
+    }
+
+    private fun mapToSpeechLocale(lang: String): String {
+        return when (lang.lowercase(Locale.ROOT)) {
+            "ko" -> "ko-KR"
+            "en" -> "en-US"
+            "ja" -> "ja-JP"
+            "zh" -> "zh-CN"
+            "es" -> "es-ES"
+            "fr" -> "fr-FR"
+            "de" -> "de-DE"
+            else -> lang
+        }
+    }
+
+    private fun scheduleInternalReconnect(delayMs: Long, recreateRecognizer: Boolean) {
+        if (!isInternalListening || isInternalStopping || isExiting || isDestroyed) return
+        mainHandler.removeCallbacks(internalReconnectRunnable)
+        if (recreateRecognizer) {
+            destroyInternalRecognizer()
+        }
+        mainHandler.postDelayed(internalReconnectRunnable, delayMs)
+    }
+
+    private fun appendInternalFinalText(chunk: String) {
+        val trimmed = chunk.trim()
+        if (trimmed.isEmpty()) return
+        if (internalAccumulated.isNotEmpty()) {
+            internalAccumulated.append(' ')
+        }
+        internalAccumulated.append(trimmed)
+    }
+
+    private fun buildInternalCombinedText(): String {
+        val base = internalAccumulated.toString().trim()
+        val partial = internalPartial.trim()
+        val raw = when {
+            base.isEmpty() -> partial
+            partial.isEmpty() -> base
+            else -> "$base $partial"
+        }
+        return VNoteApi.formatSentencesWithDoubleSpace(raw)
+    }
+
+    private fun stopInternalSttAndFinalize(autoClose: Boolean) {
+        if (!isInternalListening || isInternalStopping || isExiting || isDestroyed) return
+        isInternalStopping = true
+        pendingInternalAutoClose = autoClose
+
+        mainHandler.removeCallbacks(autoTimeoutRunnable)
+        mainHandler.removeCallbacks(internalReconnectRunnable)
+        mainHandler.removeCallbacks(internalStopTimeoutRunnable)
+
+        if (isInternalSessionActive && speechRecognizer != null) {
+            try {
+                speechRecognizer?.stopListening()
+                mainHandler.postDelayed(internalStopTimeoutRunnable, 450L)
+            } catch (_: Exception) {
+                completeInternalStop()
+            }
+        } else {
+            completeInternalStop()
+        }
+    }
+
+    private fun completeInternalStop() {
+        mainHandler.removeCallbacks(internalStopTimeoutRunnable)
+        mainHandler.removeCallbacks(internalReconnectRunnable)
+
+        if (!isInternalListening && !isInternalStopping) return
+
+        isInternalListening = false
+        isInternalStopping = false
+        isInternalSessionActive = false
+        isInternalLiveDisplayEnabled = false
+
+        if (internalPartial.isNotEmpty()) {
+            appendInternalFinalText(internalPartial)
+            internalPartial = ""
+        }
+
+        destroyInternalRecognizer()
+
+        val finalText = VNoteApi.formatSentencesWithDoubleSpace(internalAccumulated.toString().trim())
+        if (pendingInternalAutoClose) {
+            if (finalText.isNotEmpty()) {
+                listener.onResultTextChanged("", visible = false)
+                saveTextAndExit(finalText)
+            } else {
+                showNoSpeechState()
+            }
+        } else {
+            if (finalText.isNotEmpty()) {
+                listener.onResultTextChanged(finalText, visible = true)
+                listener.onStatusChanged("수신 완료!", isError = false)
+            } else {
+                showNoSpeechState()
+            }
+        }
+    }
+
+    private fun stopInternalSttImmediately(): String {
+        mainHandler.removeCallbacks(autoTimeoutRunnable)
+        mainHandler.removeCallbacks(internalReconnectRunnable)
+        mainHandler.removeCallbacks(internalStopTimeoutRunnable)
+
+        isInternalListening = false
+        isInternalStopping = false
+        isInternalSessionActive = false
+        isInternalLiveDisplayEnabled = false
+
+        if (internalPartial.isNotEmpty()) {
+            appendInternalFinalText(internalPartial)
+            internalPartial = ""
+        }
+        destroyInternalRecognizer()
+
+        return VNoteApi.formatSentencesWithDoubleSpace(internalAccumulated.toString().trim())
+    }
+
+    private fun destroyInternalRecognizer() {
+        val sr = speechRecognizer ?: return
+        speechRecognizer = null
+        try {
+            sr.cancel()
+        } catch (_: Exception) {}
+        try {
+            sr.destroy()
+        } catch (_: Exception) {}
+    }
+
+    // ========================================================================
+    // 외부 STT AI (WAV 녹음 -> API 전송)
+    // ========================================================================
     private fun startRecording() {
         if (wavRecorder?.isRecording == true || isExiting || isDestroyed) return
         val file = File(context.cacheDir, "voice_record.wav")
@@ -204,7 +589,7 @@ class VNoteEngine(
         val rec = WavRecorder(file)
         if (rec.start()) {
             wavRecorder = rec
-            listener.onStatusChanged("녹음중..", isError = false)
+            listener.onStatusChanged(recordingStatusText(isInternal = false), isError = false)
             mainHandler.removeCallbacks(autoTimeoutRunnable)
             mainHandler.postDelayed(autoTimeoutRunnable, maxRecordMs)
         } else {
@@ -215,7 +600,12 @@ class VNoteEngine(
     }
 
     fun processAudio(autoClose: Boolean) {
-        if (isProcessing || isExiting || isDestroyed) return
+        if (isProcessing || isExiting || isDestroyed || isInternalStopping) return
+
+        if (isInternalListening) {
+            stopInternalSttAndFinalize(autoClose = autoClose)
+            return
+        }
 
         var stoppedJustNow = false
         if (wavRecorder?.isRecording == true) {
@@ -326,6 +716,7 @@ class VNoteEngine(
         if (isExiting || isDestroyed) return
         isExiting = true
         mainHandler.removeCallbacksAndMessages(null)
+        stopInternalSttImmediately()
         if (wavRecorder?.isRecording == true) {
             wavRecorder?.stop()
             wavRecorder = null
@@ -361,6 +752,7 @@ class VNoteEngine(
     fun destroy() {
         isDestroyed = true
         mainHandler.removeCallbacksAndMessages(null)
+        stopInternalSttImmediately()
         wavRecorder?.stop()
         wavRecorder = null
     }
@@ -387,6 +779,11 @@ object VNotePrefs {
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.replace(Regex("\\s+"), "").ifEmpty { getDefaultBaseUrl() }
         return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
+    }
+
+    fun isInternalStt(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean("use_internal_stt", false)
     }
 
     fun getBaseUrl(context: Context): String {
@@ -443,6 +840,7 @@ object VNotePrefs {
 
     fun saveSettings(
         context: Context,
+        useInternalStt: Boolean,
         baseUrl: String,
         apiKey: String,
         model: String,
@@ -454,6 +852,7 @@ object VNotePrefs {
         autoSaveKeyCode: Int
     ) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean("use_internal_stt", useInternalStt)
             .putString("api_base_url", baseUrl)
             .putString("groq_api_key", apiKey)
             .putString("groq_model", model)
@@ -1016,7 +1415,7 @@ object VNoteApi {
         return norm in set
     }
 
-    private fun formatSentencesWithDoubleSpace(raw: String): String {
+    fun formatSentencesWithDoubleSpace(raw: String): String {
         if (raw.isEmpty()) return ""
         return raw.replace(Regex("([.!?])\\s+"), "$1  ").trim()
     }
