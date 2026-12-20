@@ -100,6 +100,9 @@ class MainActivity : Activity(), VNoteEngine.Listener {
 
     override fun onStatusChanged(message: String, isError: Boolean) {
         if (isFinishing || isDestroyed) return
+        if (::modelView.isInitialized) {
+            modelView.text = formatMainModelLabel()
+        }
         updateStatus(message, isError)
     }
 
@@ -219,7 +222,14 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.CENTER_VERTICAL
             )
-            setOnClickListener { if (!engine.isExiting) openSettingsPage() }
+            setOnClickListener {
+                if (engine.isExiting) return@setOnClickListener
+                if (engine.isSendingAudio()) {
+                    Toast.makeText(this@MainActivity, "전송 중에는 설정을 열 수 없습니다.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                openSettingsPage()
+            }
         }
 
         topBar.addView(statusView)
