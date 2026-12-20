@@ -688,11 +688,12 @@ class VNoteEngine(
         val baseUrl = VNotePrefs.getBaseUrl(context)
         val modelName = VNotePrefs.getModel(context)
         val language = VNotePrefs.getLanguage(context)
+        val sensitivity = VNotePrefs.getVoiceSensitivity(context)
         val trimmedFile = File(context.cacheDir, "voice_record_trimmed.wav")
 
         Thread {
             try {
-                val uploadFile = VNoteAudio.prepareVoiceAudio(file, trimmedFile)
+                val uploadFile = VNoteAudio.prepareVoiceAudio(file, trimmedFile, sensitivity)
                 if (uploadFile == null) {
                     mainHandler.post {
                         isProcessing = false
@@ -819,6 +820,7 @@ class VNoteEngine(
 object VNotePrefs {
     private const val PREFS_NAME = "stt_prefs"
     const val DEFAULT_MODEL = "whisper-large-v3-turbo"
+    const val DEFAULT_VOICE_SENSITIVITY = 5
 
     fun getDefaultBaseUrl(): String {
         return StringBuilder()
@@ -873,6 +875,12 @@ object VNotePrefs {
             .getString("stt_language", "ko") ?: "ko").trim()
     }
 
+    fun getVoiceSensitivity(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("voice_sensitivity", DEFAULT_VOICE_SENSITIVITY)
+            .coerceIn(1, 10)
+    }
+
     fun getStatusFontSize(context: Context): Float {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getFloat("status_font_size", 23f)
@@ -921,6 +929,7 @@ object VNotePrefs {
         model: String,
         models: List<String>,
         language: String,
+        voiceSensitivity: Int,
         statusSize: Float,
         bodySize: Float,
         buttonSize: Float,
@@ -937,6 +946,7 @@ object VNotePrefs {
             .putString("groq_model", model)
             .putString("cached_models_list", models.joinToString("\n"))
             .putString("stt_language", language)
+            .putInt("voice_sensitivity", voiceSensitivity.coerceIn(1, 10))
             .putFloat("status_font_size", statusSize)
             .putFloat("body_font_size", bodySize)
             .putFloat("button_font_size", buttonSize)
@@ -1127,7 +1137,11 @@ object VNoteAudio {
         }.start()
     }
 
-    fun prepareVoiceAudio(rawFile: File, outTrimmedFile: File): File? {
+    fun prepareVoiceAudio(
+        rawFile: File,
+        outTrimmedFile: File,
+        sensitivity: Int = VNotePrefs.DEFAULT_VOICE_SENSITIVITY
+    ): File? {
         val headerSize = 44L
         if (!rawFile.exists() || rawFile.length() <= headerSize + 3200L) return null
 
@@ -1165,22 +1179,42 @@ object VNoteAudio {
                 framePeakList[f] = framePeak
             }
 
-            if (overallPeak < 220) return null
+            val level = sensitivity.coerceIn(1, 10)
+            val minOverallPeak = if (level >= 5) {
+                350 - (level - 5) * 42
+            } else {
+                350 + (5 - level) * 150
+            }
+            val minFramePeak = (minOverallPeak * 0.85).roundToInt()
+            val minRms = if (level >= 5) {
+                120.0 - (level - 5) * 14.0
+            } else {
+                120.0 + (5 - level) * 45.0
+            }
+            val noiseMultiplier = 2.4 + (5 - level) * 0.15
+            val minActiveFrames = when {
+                level >= 8 -> 3
+                level <= 3 -> 7
+                else -> 5
+            }
+
+            if (overallPeak < minOverallPeak) return null
 
             val sortedRms = frameRmsList.sortedArray()
             val p20 = sortedRms[(sortedRms.size * 0.2).toInt().coerceIn(0, sortedRms.lastIndex)]
-            val noiseFloor = min(p20, 300.0)
-            val rmsThreshold = max(85.0, noiseFloor * 2.0)
+            val noiseFloor = min(p20, 350.0)
+            val rmsThreshold = max(minRms, noiseFloor * noiseMultiplier)
 
             val isActive = BooleanArray(frameCount)
+            val detectLimit = if (frameCount > 10) frameCount - 3 else frameCount
             var activeFrames = 0
-            for (i in 0 until frameCount) {
-                if (frameRmsList[i] >= rmsThreshold && framePeakList[i] >= 220) {
+            for (i in 0 until detectLimit) {
+                if (frameRmsList[i] >= rmsThreshold && framePeakList[i] >= minFramePeak) {
                     isActive[i] = true
                     activeFrames++
                 }
             }
-            if (activeFrames < 4) return null
+            if (activeFrames < minActiveFrames) return null
 
             val prePadFrames = 15
             val postPadFrames = 20
@@ -1432,11 +1466,12 @@ object VNoteApi {
                 val compressionRatio = seg.optDouble("compression_ratio", 1.0)
 
                 val isLikelyNoSpeech =
-                    noSpeechProb >= 0.72 ||
-                    (noSpeechProb >= 0.50 && avgLogprob <= -0.85) ||
-                    avgLogprob <= -1.35 ||
-                    (compressionRatio >= 2.4 && noSpeechProb >= 0.35) ||
-                    isObviousSubtitleHallucination(segText)
+                    noSpeechProb >= 0.65 ||
+                    (noSpeechProb >= 0.40 && avgLogprob <= -0.75) ||
+                    avgLogprob <= -1.25 ||
+                    (compressionRatio >= 2.4 && noSpeechProb >= 0.30) ||
+                    isObviousSubtitleHallucination(segText) ||
+                    (isAmbiguousHallucinationPhrase(segText) && (noSpeechProb >= 0.20 || avgLogprob <= -0.55))
 
                 if (!isLikelyNoSpeech) {
                     validParts.add(segText)
@@ -1471,6 +1506,45 @@ object VNoteApi {
             norm.contains("ご視聴ありがとうございました") ||
             norm.contains("チャンネル登録お願いします") ||
             norm.contains("谢谢观看")
+    }
+
+    private fun isAmbiguousHallucinationPhrase(text: String): Boolean {
+        val norm = text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+        val set = setOf(
+            "안녕하세요",
+            "안녕하세요반갑습니다",
+            "감사합니다",
+            "고맙습니다",
+            "수고하셨습니다",
+            "죄송합니다",
+            "안녕히계세요",
+            "안녕히가세요",
+            "네",
+            "아니요",
+            "응",
+            "아",
+            "음",
+            "어",
+            "어어",
+            "음음",
+            "hello",
+            "hi",
+            "thankyou",
+            "thanks",
+            "bye",
+            "goodbye",
+            "you",
+            "yes",
+            "no",
+            "okay",
+            "ok",
+            "こんにちは",
+            "ありがとうございます",
+            "ありがとうございました",
+            "你好",
+            "谢谢"
+        )
+        return norm in set
     }
 
     fun formatSentencesWithDoubleSpace(raw: String): String {
