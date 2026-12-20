@@ -1069,7 +1069,7 @@ object VNoteAudio {
             val noteIndex = if (isFirst) i else (i - splitSample)
             val noteLen = if (isFirst) splitSample else (numSamples - splitSample)
             val t = noteIndex.toDouble() / sampleRate
-            val freq = if (isFirst) 1046.5 else 1568.0 // C6 -> G6 ("띠-링")
+            val freq = if (isFirst) 1046.5 else 1568.0
 
             val attackSamples = max(1.0, sampleRate * 0.005)
             val attack = if (noteIndex < attackSamples) noteIndex / attackSamples else 1.0
@@ -1136,4 +1136,386 @@ object VNoteAudio {
             val totalSamples = (bytes.size - 44) / 2
             if (totalSamples < 1600) return null
 
-            val skipSamples = if (totalSamples > 3
+            val skipSamples = if (totalSamples > 3200) 1280 else 320
+            val usableSamples = totalSamples - skipSamples
+            val frameSize = 320
+            val frameCount = usableSamples / frameSize
+            if (frameCount <= 0) return null
+
+            val frameRmsList = DoubleArray(frameCount)
+            val framePeakList = IntArray(frameCount)
+            var overallPeak = 0
+
+            var offset = 44 + skipSamples * 2
+            for (f in 0 until frameCount) {
+                var sumSq = 0.0
+                var framePeak = 0
+                for (s in 0 until frameSize) {
+                    val low = bytes[offset].toInt() and 0xFF
+                    val high = bytes[offset + 1].toInt()
+                    val sample = ((high shl 8) or low).toShort().toInt()
+                    offset += 2
+
+                    val absSample = abs(sample)
+                    if (absSample > framePeak) framePeak = absSample
+                    sumSq += sample.toDouble() * sample.toDouble()
+                }
+                if (framePeak > overallPeak) overallPeak = framePeak
+                frameRmsList[f] = sqrt(sumSq / frameSize)
+                framePeakList[f] = framePeak
+            }
+
+            if (overallPeak < 220) return null
+
+            val sortedRms = frameRmsList.sortedArray()
+            val p20 = sortedRms[(sortedRms.size * 0.2).toInt().coerceIn(0, sortedRms.lastIndex)]
+            val noiseFloor = min(p20, 300.0)
+            val rmsThreshold = max(85.0, noiseFloor * 2.0)
+
+            val isActive = BooleanArray(frameCount)
+            var activeFrames = 0
+            for (i in 0 until frameCount) {
+                if (frameRmsList[i] >= rmsThreshold && framePeakList[i] >= 220) {
+                    isActive[i] = true
+                    activeFrames++
+                }
+            }
+            if (activeFrames < 4) return null
+
+            val prePadFrames = 15
+            val postPadFrames = 20
+            val keepFrame = BooleanArray(frameCount)
+            for (i in 0 until frameCount) {
+                if (isActive[i]) {
+                    val start = max(0, i - prePadFrames)
+                    val end = min(frameCount - 1, i + postPadFrames)
+                    for (k in start..end) {
+                        keepFrame[k] = true
+                    }
+                }
+            }
+
+            val keptCount = keepFrame.count { it }
+            if (keptCount <= 0) return null
+            if (keptCount >= (frameCount * 0.85).toInt()) {
+                return rawFile
+            }
+
+            val frameBytes = frameSize * 2
+            val totalAudioLen = keptCount.toLong() * frameBytes
+            val header = buildWavHeader(totalAudioLen, 16000)
+
+            BufferedOutputStream(FileOutputStream(outTrimmedFile)).use { bos ->
+                bos.write(header)
+                val baseOffset = 44 + skipSamples * 2
+                for (f in 0 until frameCount) {
+                    if (keepFrame[f]) {
+                        bos.write(bytes, baseOffset + f * frameBytes, frameBytes)
+                    }
+                }
+                bos.flush()
+            }
+            outTrimmedFile
+        } catch (_: Exception) {
+            rawFile
+        }
+    }
+}
+
+// ============================================================================
+// 5. STT API 통신 및 무음 환각 필터링
+// ============================================================================
+object VNoteApi {
+    data class ModelFetchResult(
+        val models: List<String>,
+        val message: String
+    )
+
+    private class HttpStatusException(val code: Int) : RuntimeException("HTTP $code")
+
+    fun isNetworkConnected(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isAudioModelId(id: String): Boolean {
+        val lower = id.lowercase(Locale.ROOT)
+        return lower.contains("whisper") ||
+            lower.contains("transcribe") ||
+            lower.contains("stt") ||
+            lower.contains("asr") ||
+            lower.contains("audio")
+    }
+
+    fun fetchAvailableModels(baseUrl: String, apiKey: String): ModelFetchResult {
+        return try {
+            val url = URL(baseUrl + "models")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 10000
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { BufferedReader(InputStreamReader(it, "UTF-8")).use { r -> r.readText() } } ?: ""
+
+            when (code) {
+                200 -> {
+                    val dataArray = JSONObject(body).optJSONArray("data")
+                    val rawIds = mutableListOf<String>()
+                    if (dataArray != null) {
+                        for (i in 0 until dataArray.length()) {
+                            val id = dataArray.optJSONObject(i)?.optString("id", "")?.trim() ?: ""
+                            if (id.isNotEmpty()) rawIds.add(id)
+                        }
+                    }
+                    val distinctIds = rawIds.distinct()
+                    val audioModels = distinctIds.filter { isAudioModelId(it) }.sorted()
+                    val otherModels = distinctIds.filterNot { isAudioModelId(it) }.sorted()
+                    val sorted = audioModels + otherModels
+
+                    if (sorted.isEmpty()) {
+                        ModelFetchResult(emptyList(), "▶ 실패: 사용 가능한 모델 목록이 비어 있습니다.")
+                    } else {
+                        ModelFetchResult(sorted, "▶ 연결 성공! 사용 가능한 모델 ${sorted.size}개를 불러왔습니다.")
+                    }
+                }
+                401 -> ModelFetchResult(emptyList(), "▶ 실패: API 키가 유효하지 않음 (401)")
+                404 -> ModelFetchResult(emptyList(), "▶ 실패: 서버 주소(URL)를 찾을 수 없음 (404)")
+                else -> ModelFetchResult(emptyList(), "▶ 실패: 서버 응답 오류 (HTTP $code)")
+            }
+        } catch (e: Exception) {
+            ModelFetchResult(emptyList(), "▶ 실패: 네트워크/서버 오류 (${e.message})")
+        }
+    }
+
+    fun verifyApiKeyAndModel(baseUrl: String, apiKey: String, modelName: String): Boolean {
+        return try {
+            val url = URL(baseUrl + "models/" + modelName)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 10000
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            val code = conn.responseCode
+            if (code == 200) {
+                true
+            } else if (code == 404) {
+                val listResult = fetchAvailableModels(baseUrl, apiKey)
+                listResult.models.contains(modelName)
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun transcribeAudio(
+        baseUrl: String,
+        file: File,
+        apiKey: String,
+        modelName: String,
+        language: String
+    ): String {
+        val useVerboseJson = modelName.contains("whisper", ignoreCase = true)
+        val rawText = try {
+            executeTranscriptionRequest(
+                baseUrl = baseUrl,
+                file = file,
+                apiKey = apiKey,
+                modelName = modelName,
+                language = language,
+                responseFormat = if (useVerboseJson) "verbose_json" else "json"
+            )
+        } catch (e: HttpStatusException) {
+            if (useVerboseJson && e.code == 400) {
+                executeTranscriptionRequest(
+                    baseUrl = baseUrl,
+                    file = file,
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    language = language,
+                    responseFormat = "json"
+                )
+            } else {
+                throw RuntimeException("HTTP ${e.code}")
+            }
+        }
+        return formatSentencesWithDoubleSpace(rawText)
+    }
+
+    private fun executeTranscriptionRequest(
+        baseUrl: String,
+        file: File,
+        apiKey: String,
+        modelName: String,
+        language: String,
+        responseFormat: String
+    ): String {
+        val boundary = "----VNoteBoundary" + System.currentTimeMillis()
+        val url = URL(baseUrl + "audio/transcriptions")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            doInput = true
+            useCaches = false
+            connectTimeout = 15000
+            readTimeout = 30000
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+
+        DataOutputStream(conn.outputStream).use { out ->
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
+            out.writeBytes("$modelName\r\n")
+
+            if (language.isNotEmpty()) {
+                out.writeBytes("--$boundary\r\n")
+                out.writeBytes("Content-Disposition: form-data; name=\"language\"\r\n\r\n")
+                out.writeBytes("$language\r\n")
+            }
+
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"temperature\"\r\n\r\n")
+            out.writeBytes("0\r\n")
+
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"response_format\"\r\n\r\n")
+            out.writeBytes("$responseFormat\r\n")
+
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n")
+            out.writeBytes("Content-Type: audio/wav\r\n\r\n")
+
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(4096)
+                var len: Int
+                while (fis.read(buf).also { len = it } != -1) {
+                    out.write(buf, 0, len)
+                }
+            }
+            out.writeBytes("\r\n--$boundary--\r\n")
+            out.flush()
+        }
+
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val response = stream?.let {
+            BufferedReader(InputStreamReader(it, "UTF-8")).use { r -> r.readText() }
+        } ?: ""
+        if (code !in 200..299) {
+            throw HttpStatusException(code)
+        }
+
+        val json = JSONObject(response)
+        val segments = json.optJSONArray("segments")
+        if (segments != null) {
+            if (segments.length() == 0) return ""
+            val validParts = mutableListOf<String>()
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONObject(i) ?: continue
+                val segText = seg.optString("text", "").trim()
+                if (!containsLetterOrDigit(segText)) continue
+
+                val noSpeechProb = seg.optDouble("no_speech_prob", 0.0)
+                val avgLogprob = seg.optDouble("avg_logprob", 0.0)
+                val compressionRatio = seg.optDouble("compression_ratio", 1.0)
+
+                val isLikelyNoSpeech =
+                    noSpeechProb >= 0.72 ||
+                    (noSpeechProb >= 0.50 && avgLogprob <= -0.85) ||
+                    avgLogprob <= -1.35 ||
+                    (compressionRatio >= 2.4 && noSpeechProb >= 0.35) ||
+                    isObviousSubtitleHallucination(segText)
+
+                if (!isLikelyNoSpeech) {
+                    validParts.add(segText)
+                }
+            }
+            return validParts.joinToString(" ").trim()
+        }
+
+        val resultText = json.optString("text", "").trim()
+        if (!containsLetterOrDigit(resultText)) return ""
+        if (isObviousSubtitleHallucination(resultText)) return ""
+        return resultText
+    }
+
+    private fun containsLetterOrDigit(text: String): Boolean {
+        return text.any { it.isLetterOrDigit() }
+    }
+
+    private fun isObviousSubtitleHallucination(text: String): Boolean {
+        val norm = text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+        if (norm.isEmpty()) return true
+        return norm.contains("시청해주셔서감사") ||
+            norm.contains("시청해줘서감사") ||
+            norm.contains("구독과좋아요") ||
+            norm.contains("좋아요와구독") ||
+            norm.contains("다음영상에서만나요") ||
+            norm.contains("thanksforwatching") ||
+            norm.contains("thankyouforwatching") ||
+            norm.contains("pleasesubscribe") ||
+            norm.contains("subtitlesby") ||
+            norm.contains("amaraorg") ||
+            norm.contains("ご視聴ありがとうございました") ||
+            norm.contains("チャンネル登録お願いします") ||
+            norm.contains("谢谢观看")
+    }
+
+    fun formatSentencesWithDoubleSpace(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return raw.replace(Regex("([.!?])\\s+"), "$1  ").trim()
+    }
+}
+
+// ============================================================================
+// 6. 파일 저장소 (V-Note/vnoteYY/vnoteYYMMDD_키워드.txt)
+// ============================================================================
+object VNoteStorage {
+    const val NO_SPEECH_TEXT = "음성 없음"
+
+    data class SaveResult(
+        val folderName: String,
+        val fileName: String
+    )
+
+    fun saveNote(text: String): SaveResult {
+        val firstTwoWords = text.trim()
+            .split(Regex("\\s+"))
+            .take(2)
+            .joinToString("")
+        val cleanChars = firstTwoWords.filter { it.isLetterOrDigit() }
+        val keyword = cleanChars.take(10).ifEmpty { "메모" }
+
+        val now = Date()
+        val yearStr = SimpleDateFormat("yy", Locale.US).format(now)
+        val dateStr = SimpleDateFormat("yyMMdd", Locale.US).format(now)
+        val folderName = "vnote$yearStr"
+
+        val rootDir = File(Environment.getExternalStorageDirectory(), "V-Note")
+        val dir = File(rootDir, folderName)
+        if (!dir.exists()) dir.mkdirs()
+
+        val baseName = "vnote" + dateStr + "_" + keyword
+        var targetFile = File(dir, "$baseName.txt")
+        var index = 1
+        while (targetFile.exists()) {
+            targetFile = File(dir, "${baseName}_$index.txt")
+            index++
+        }
+
+        targetFile.writeText(text + "\n")
+        return SaveResult(folderName, targetFile.name)
+    }
+}
