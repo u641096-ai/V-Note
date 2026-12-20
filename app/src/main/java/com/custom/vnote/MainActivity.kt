@@ -45,6 +45,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
 
     private var isCapturingKey = false
     private var onKeyCaptured: ((Int) -> Unit)? = null
+    private var lastCapturedKeyCode = KeyEvent.KEYCODE_UNKNOWN
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -144,6 +145,31 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         } else {
             "외부 STT | ${VNotePrefs.getModel(this)} ($langDisplay)"
         }
+    }
+
+    private fun triggerAutoAction() {
+        engine.handleAutoAction()
+    }
+
+    private fun triggerRecordOnlyAction() {
+        engine.handleRecordOnlyAction()
+    }
+
+    private fun triggerSendCheckAction() {
+        engine.processAudio(autoClose = false)
+    }
+
+    private fun triggerSaveCloseAction() {
+        val boxText = if (::resultEdit.isInitialized && resultEdit.visibility == View.VISIBLE) {
+            resultEdit.text.toString().trim()
+        } else {
+            ""
+        }
+        engine.handleSaveAndClose(boxText)
+    }
+
+    private fun triggerResetAction() {
+        engine.resetToInitial()
     }
 
     private fun buildMainPageLayout(): LinearLayout {
@@ -272,34 +298,27 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         val autoBtn = createEinkButton("Auto", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { engine.handleAutoAction() }
+            setOnClickListener { triggerAutoAction() }
         }
         val recordBtn = createEinkButton("◉", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { engine.handleRecordOnlyAction() }
+            setOnClickListener { triggerRecordOnlyAction() }
         }
         val sendCheckBtn = createEinkButton("➤ | ✓", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { engine.processAudio(autoClose = false) }
+            setOnClickListener { triggerSendCheckAction() }
         }
         val saveCloseBtn = createEinkButton("↓| X", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener {
-                val boxText = if (resultEdit.visibility == View.VISIBLE) {
-                    resultEdit.text.toString().trim()
-                } else {
-                    ""
-                }
-                engine.handleSaveAndClose(boxText)
-            }
+            setOnClickListener { triggerSaveCloseAction() }
         }
         val resetBtn = createEinkButton("⌫", btnSize, 4, 7).apply {
             layoutParams = equalBtnParams()
             setSingleLine(true)
-            setOnClickListener { engine.resetToInitial() }
+            setOnClickListener { triggerResetAction() }
         }
 
         btnRow.addView(autoBtn)
@@ -388,6 +407,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
     }
 
     private fun formatKeyName(keyCode: Int): String {
+        if (keyCode <= KeyEvent.KEYCODE_UNKNOWN) return "미지정"
         return KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")
     }
 
@@ -398,6 +418,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
     private fun closeSettingsPage() {
         isCapturingKey = false
         onKeyCaptured = null
+        lastCapturedKeyCode = KeyEvent.KEYCODE_UNKNOWN
         settingsPageLayout.visibility = View.GONE
         mainPageLayout.visibility = View.VISIBLE
     }
@@ -428,6 +449,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         settingsPageLayout.removeAllViews()
         isCapturingKey = false
         onKeyCaptured = null
+        lastCapturedKeyCode = KeyEvent.KEYCODE_UNKNOWN
 
         val uiSize = VNotePrefs.getButtonFontSize(this)
         val scale = uiSize / 13.5f
@@ -896,55 +918,140 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         val bodySizeRow = createSizeInputRow("2. 본문 글씨 크기", bodySizeInput)
         val buttonSizeRow = createSizeInputRow("3. 버튼/설정 글씨 크기", buttonSizeInput)
 
-        var pendingKeyCode = VNotePrefs.getAutoSaveKey(this)
+        class KeyMappingSlot(
+            val title: String,
+            var keyCode: Int
+        ) {
+            lateinit var displayBox: TextView
+        }
 
-        val keyMapRow = LinearLayout(this).apply {
+        val keySlots = listOf(
+            KeyMappingSlot("1. Auto", VNotePrefs.getAutoSaveKey(this)),
+            KeyMappingSlot("2. ◉ (녹음)", VNotePrefs.getRecordOnlyKey(this)),
+            KeyMappingSlot("3. ➤|✓ (전송)", VNotePrefs.getSendCheckKey(this)),
+            KeyMappingSlot("4. ↓|X (저장)", VNotePrefs.getSaveCloseKey(this)),
+            KeyMappingSlot("5. ⌫ (지움)", VNotePrefs.getResetKey(this))
+        )
+        var activeCaptureSlot: KeyMappingSlot? = null
+
+        val keyMapHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 20, 0, 6)
+            setPadding(0, 22, 0, 6)
         }
 
-        val keyMapLabel = TextView(this).apply {
-            text = "Auto 버튼 매핑 : "
+        val keyMapSectionLabel = TextView(this).apply {
+            text = "키 매핑 설정 (하단 기능 버튼)"
             setTextColor(Color.BLACK)
             textSize = uiSize
-        }
-
-        val keyDisplayBox = TextView(this).apply {
-            text = formatKeyName(pendingKeyCode)
-            setTextColor(Color.BLACK)
-            textSize = uiSize
-            gravity = Gravity.CENTER
-            background = createEinkBoxDrawable()
-            setPadding(12, 8, 12, 8)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val captureKeyBtn = createEinkButton("키값받기", uiSize * 0.9f, 16, 8).apply {
+        val resetKeysBtn = createEinkButton("기본값", uiSize * 0.9f, 16, 8).apply {
             setOnClickListener {
-                urlInput.clearFocus()
-                keyInput.clearFocus()
-                customModelInput.clearFocus()
-                customLangInput.clearFocus()
-                statusSizeInput.clearFocus()
-                bodySizeInput.clearFocus()
-                buttonSizeInput.clearFocus()
-
-                isCapturingKey = true
-                keyDisplayBox.text = "키를 누르세요..."
-                onKeyCaptured = { code ->
-                    pendingKeyCode = code
-                    keyDisplayBox.text = formatKeyName(code)
-                    isCapturingKey = false
-                    onKeyCaptured = null
+                activeCaptureSlot = null
+                isCapturingKey = false
+                onKeyCaptured = null
+                keySlots.forEachIndexed { idx, slot ->
+                    slot.keyCode = if (idx == 0) KeyEvent.KEYCODE_NUMPAD_1 else KeyEvent.KEYCODE_UNKNOWN
+                    slot.displayBox.text = formatKeyName(slot.keyCode)
                 }
             }
         }
 
-        keyMapRow.addView(keyMapLabel)
-        keyMapRow.addView(keyDisplayBox)
-        keyMapRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(10, 1) })
-        keyMapRow.addView(captureKeyBtn)
+        keyMapHeaderRow.addView(keyMapSectionLabel)
+        keyMapHeaderRow.addView(resetKeysBtn)
+
+        val keyMapRowsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        keySlots.forEach { slot ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(8, 4, 0, 4)
+            }
+
+            val labelView = TextView(this).apply {
+                text = slot.title
+                setTextColor(Color.BLACK)
+                textSize = uiSize * 0.92f
+                setSingleLine(true)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+            }
+
+            val displayBox = TextView(this).apply {
+                text = formatKeyName(slot.keyCode)
+                setTextColor(Color.BLACK)
+                textSize = uiSize * 0.9f
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                background = createEinkBoxDrawable()
+                setPadding(8, 8, 8, 8)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            slot.displayBox = displayBox
+
+            val captureBtn = createEinkButton("키값받기", uiSize * 0.85f, 12, 8).apply {
+                setSingleLine(true)
+                setOnClickListener {
+                    urlInput.clearFocus()
+                    keyInput.clearFocus()
+                    customModelInput.clearFocus()
+                    customLangInput.clearFocus()
+                    statusSizeInput.clearFocus()
+                    bodySizeInput.clearFocus()
+                    buttonSizeInput.clearFocus()
+
+                    activeCaptureSlot?.let { prev ->
+                        prev.displayBox.text = formatKeyName(prev.keyCode)
+                    }
+                    activeCaptureSlot = slot
+                    isCapturingKey = true
+                    displayBox.text = "키 입력.."
+                    onKeyCaptured = { code ->
+                        keySlots.forEach { other ->
+                            if (other !== slot && other.keyCode == code) {
+                                other.keyCode = KeyEvent.KEYCODE_UNKNOWN
+                                other.displayBox.text = formatKeyName(KeyEvent.KEYCODE_UNKNOWN)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "중복 키 해제: ${other.title}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        slot.keyCode = code
+                        displayBox.text = formatKeyName(code)
+                        activeCaptureSlot = null
+                        isCapturingKey = false
+                        onKeyCaptured = null
+                    }
+                }
+            }
+
+            val clearBtn = createEinkButton("해제", uiSize * 0.85f, 10, 8).apply {
+                setSingleLine(true)
+                setOnClickListener {
+                    if (activeCaptureSlot === slot) {
+                        activeCaptureSlot = null
+                        isCapturingKey = false
+                        onKeyCaptured = null
+                    }
+                    slot.keyCode = KeyEvent.KEYCODE_UNKNOWN
+                    displayBox.text = formatKeyName(KeyEvent.KEYCODE_UNKNOWN)
+                }
+            }
+
+            row.addView(labelView)
+            row.addView(displayBox)
+            row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(6, 1) })
+            row.addView(captureBtn)
+            row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(6, 1) })
+            row.addView(clearBtn)
+            keyMapRowsContainer.addView(row)
+        }
 
         savePageBtn.setOnClickListener {
             val newUrl = VNotePrefs.normalizeBaseUrl(urlInput.text.toString())
@@ -984,7 +1091,11 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                 statusSize = newStatusSize,
                 bodySize = newBodySize,
                 buttonSize = newButtonSize,
-                autoSaveKeyCode = pendingKeyCode
+                autoSaveKeyCode = keySlots[0].keyCode,
+                recordOnlyKeyCode = keySlots[1].keyCode,
+                sendCheckKeyCode = keySlots[2].keyCode,
+                saveCloseKeyCode = keySlots[3].keyCode,
+                resetKeyCode = keySlots[4].keyCode
             )
 
             refreshMainPageUI()
@@ -1001,7 +1112,8 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         container.addView(statusSizeRow)
         container.addView(bodySizeRow)
         container.addView(buttonSizeRow)
-        container.addView(keyMapRow)
+        container.addView(keyMapHeaderRow)
+        container.addView(keyMapRowsContainer)
 
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1032,19 +1144,48 @@ class MainActivity : Activity(), VNoteEngine.Listener {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (engine.isExiting) return true
         if (settingsPageLayout.visibility == View.VISIBLE) {
-            if (isCapturingKey && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            if (isCapturingKey) {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                     return super.dispatchKeyEvent(event)
                 }
-                onKeyCaptured?.invoke(event.keyCode)
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount == 0) {
+                        lastCapturedKeyCode = event.keyCode
+                        onKeyCaptured?.invoke(event.keyCode)
+                    }
+                    return true
+                }
+                if (event.action == KeyEvent.ACTION_UP) {
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_UP && event.keyCode == lastCapturedKeyCode) {
+                lastCapturedKeyCode = KeyEvent.KEYCODE_UNKNOWN
                 return true
             }
             return super.dispatchKeyEvent(event)
         }
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && event.keyCode == VNotePrefs.getAutoSaveKey(this)) {
-            engine.handleAutoAction()
-            return true
+        val keyCode = event.keyCode
+        if (keyCode > KeyEvent.KEYCODE_UNKNOWN) {
+            val action: (() -> Unit)? = when (keyCode) {
+                VNotePrefs.getAutoSaveKey(this) -> ::triggerAutoAction
+                VNotePrefs.getRecordOnlyKey(this) -> ::triggerRecordOnlyAction
+                VNotePrefs.getSendCheckKey(this) -> ::triggerSendCheckAction
+                VNotePrefs.getSaveCloseKey(this) -> ::triggerSaveCloseAction
+                VNotePrefs.getResetKey(this) -> ::triggerResetAction
+                else -> null
+            }
+            if (action != null) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount == 0) {
+                        action()
+                    }
+                    return true
+                }
+                if (event.action == KeyEvent.ACTION_UP) {
+                    return true
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
     }
