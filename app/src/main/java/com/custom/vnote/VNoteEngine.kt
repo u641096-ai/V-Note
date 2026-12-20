@@ -872,6 +872,26 @@ object VNotePrefs {
             .getInt("auto_save_key_code", KeyEvent.KEYCODE_NUMPAD_1)
     }
 
+    fun getRecordOnlyKey(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("record_only_key_code", KeyEvent.KEYCODE_UNKNOWN)
+    }
+
+    fun getSendCheckKey(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("send_check_key_code", KeyEvent.KEYCODE_UNKNOWN)
+    }
+
+    fun getSaveCloseKey(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("save_close_key_code", KeyEvent.KEYCODE_UNKNOWN)
+    }
+
+    fun getResetKey(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("reset_key_code", KeyEvent.KEYCODE_UNKNOWN)
+    }
+
     fun saveSettings(
         context: Context,
         useInternalStt: Boolean,
@@ -883,7 +903,11 @@ object VNotePrefs {
         statusSize: Float,
         bodySize: Float,
         buttonSize: Float,
-        autoSaveKeyCode: Int
+        autoSaveKeyCode: Int,
+        recordOnlyKeyCode: Int,
+        sendCheckKeyCode: Int,
+        saveCloseKeyCode: Int,
+        resetKeyCode: Int
     ) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean("use_internal_stt", useInternalStt)
@@ -896,6 +920,10 @@ object VNotePrefs {
             .putFloat("body_font_size", bodySize)
             .putFloat("button_font_size", buttonSize)
             .putInt("auto_save_key_code", autoSaveKeyCode)
+            .putInt("record_only_key_code", recordOnlyKeyCode)
+            .putInt("send_check_key_code", sendCheckKeyCode)
+            .putInt("save_close_key_code", saveCloseKeyCode)
+            .putInt("reset_key_code", resetKeyCode)
             .commit()
     }
 }
