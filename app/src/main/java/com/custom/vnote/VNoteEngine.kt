@@ -20,10 +20,12 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
@@ -99,21 +101,11 @@ class VNoteEngine(
         }
     }
 
-    private fun readyStatusText(isInternal: Boolean): String {
-        return if (isInternal) "(내부 stt) 준비완료" else "(외부 stt) 준비완료"
-    }
-
-    private fun recordingStatusText(isInternal: Boolean): String {
-        return if (isInternal) "(내부 stt)녹음중.." else "(외부 stt)녹음중.."
-    }
-
-    private fun completeStatusText(isInternal: Boolean): String {
-        return if (isInternal) "(내부 stt)수신 완료!" else "(외부 stt)수신 완료!"
-    }
-
     fun playStartupChime() {
         VNoteAudio.playChimeSound()
     }
+
+    fun isSendingAudio(): Boolean = isProcessing
 
     fun isBusyOrRecording(): Boolean {
         return wavRecorder?.isRecording == true ||
@@ -130,10 +122,24 @@ class VNoteEngine(
     }
 
     fun onSettingsSaved() {
-        if (isBusyOrRecording() || isDestroyed) return
+        if (isProcessing || isExiting || isDestroyed) return
+
+        mainHandler.removeCallbacks(autoTimeoutRunnable)
+        if (isInternalListening || isInternalStopping || speechRecognizer != null) {
+            stopInternalSttImmediately()
+        }
+        if (wavRecorder?.isRecording == true) {
+            wavRecorder?.stop()
+        }
+        wavRecorder = null
+
+        internalAccumulated.setLength(0)
+        internalPartial = ""
         hasPendingAudio = false
         audioFile?.delete()
         audioFile = null
+        listener.onResultTextChanged("", visible = false)
+
         isStartupCheckInProgress = false
         mainHandler.removeCallbacks(netWatchRunnable)
         attemptStartWhenReady()
@@ -154,7 +160,7 @@ class VNoteEngine(
                 listener.onStatusChanged("연결상태확인", isError = true)
                 return false
             }
-            listener.onStatusChanged(readyStatusText(isInternal = true), isError = false)
+            listener.onStatusChanged("준비완료", isError = false)
             return true
         }
 
@@ -162,7 +168,7 @@ class VNoteEngine(
             listener.onStatusChanged("연결상태확인", isError = true)
             return false
         }
-        listener.onStatusChanged(readyStatusText(isInternal = false), isError = false)
+        listener.onStatusChanged("준비완료", isError = false)
         return true
     }
 
@@ -177,7 +183,7 @@ class VNoteEngine(
                 mainHandler.postDelayed(netWatchRunnable, 3000)
             } else {
                 mainHandler.removeCallbacks(netWatchRunnable)
-                listener.onStatusChanged(readyStatusText(isInternal = true), isError = false)
+                listener.onStatusChanged("준비완료", isError = false)
             }
             return
         }
@@ -203,7 +209,7 @@ class VNoteEngine(
 
                 if (isReady) {
                     mainHandler.removeCallbacks(netWatchRunnable)
-                    listener.onStatusChanged(readyStatusText(isInternal = false), isError = false)
+                    listener.onStatusChanged("준비완료", isError = false)
                 } else {
                     listener.onStatusChanged("연결상태확인", isError = true)
                     mainHandler.removeCallbacks(netWatchRunnable)
@@ -287,23 +293,28 @@ class VNoteEngine(
     }
 
     fun resetToInitial() {
-        if (isProcessing || isExiting || isDestroyed || isInternalStopping) {
+        if (isProcessing || isExiting || isDestroyed) {
             listener.onToast("전송 중에는 지울 수 없습니다.")
             return
         }
 
+        mainHandler.removeCallbacks(autoTimeoutRunnable)
+        if (isInternalListening || isInternalStopping || speechRecognizer != null) {
+            stopInternalSttImmediately()
+        }
+        if (wavRecorder?.isRecording == true) {
+            wavRecorder?.stop()
+        }
+        wavRecorder = null
+
         internalAccumulated.setLength(0)
         internalPartial = ""
+        hasPendingAudio = false
+        audioFile?.delete()
+        audioFile = null
         listener.onResultTextChanged("", visible = false)
 
-        if (wavRecorder?.isRecording == true || isInternalListening) {
-            listener.onStatusChanged(recordingStatusText(isInternal = isInternalListening), isError = false)
-        } else {
-            hasPendingAudio = false
-            audioFile?.delete()
-            audioFile = null
-            checkReadyState()
-        }
+        checkReadyState()
     }
 
     // ========================================================================
@@ -323,7 +334,7 @@ class VNoteEngine(
         isInternalStopping = false
         isInternalSessionActive = false
 
-        listener.onStatusChanged(recordingStatusText(isInternal = true), isError = false)
+        listener.onStatusChanged("녹음중..", isError = false)
         mainHandler.removeCallbacks(autoTimeoutRunnable)
         mainHandler.postDelayed(autoTimeoutRunnable, maxRecordMs)
         mainHandler.removeCallbacks(internalReconnectRunnable)
@@ -354,7 +365,7 @@ class VNoteEngine(
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (self !== speechRecognizer || !isInternalListening || isInternalStopping || isDestroyed) return
                     isInternalSessionActive = true
-                    listener.onStatusChanged(recordingStatusText(isInternal = true), isError = false)
+                    listener.onStatusChanged("녹음중..", isError = false)
                 }
 
                 override fun onBeginningOfSpeech() {
@@ -571,7 +582,7 @@ class VNoteEngine(
         } else {
             if (finalText.isNotEmpty()) {
                 listener.onResultTextChanged(finalText, visible = true)
-                listener.onStatusChanged(completeStatusText(isInternal = true), isError = false)
+                listener.onStatusChanged("수신 완료!", isError = false)
             } else {
                 showNoSpeechState()
             }
@@ -609,7 +620,7 @@ class VNoteEngine(
     }
 
     // ========================================================================
-    // 외부 STT AI (WAV 녹음 -> API 전송)
+    // 외부 STT AI (WAV 녹음 -> 무음 트림 -> API 전송)
     // ========================================================================
     private fun startRecording() {
         if (wavRecorder?.isRecording == true || isExiting || isDestroyed) return
@@ -619,7 +630,7 @@ class VNoteEngine(
         val rec = WavRecorder(file)
         if (rec.start()) {
             wavRecorder = rec
-            listener.onStatusChanged(recordingStatusText(isInternal = false), isError = false)
+            listener.onStatusChanged("녹음중..", isError = false)
             mainHandler.removeCallbacks(autoTimeoutRunnable)
             mainHandler.postDelayed(autoTimeoutRunnable, maxRecordMs)
         } else {
@@ -672,20 +683,26 @@ class VNoteEngine(
             return
         }
 
-        if (!VNoteAudio.hasVoiceActivity(file)) {
-            showNoSpeechState()
-            return
-        }
-
         isProcessing = true
-        listener.onStatusChanged("(외부 stt)전송중..", isError = false)
+        listener.onStatusChanged("전송중..", isError = false)
         val baseUrl = VNotePrefs.getBaseUrl(context)
         val modelName = VNotePrefs.getModel(context)
         val language = VNotePrefs.getLanguage(context)
+        val trimmedFile = File(context.cacheDir, "voice_record_trimmed.wav")
 
         Thread {
             try {
-                val formattedText = VNoteApi.transcribeAudio(baseUrl, file, apiKey, modelName, language)
+                val uploadFile = VNoteAudio.prepareVoiceAudio(file, trimmedFile)
+                if (uploadFile == null) {
+                    mainHandler.post {
+                        isProcessing = false
+                        if (isExiting || isDestroyed) return@post
+                        showNoSpeechState()
+                    }
+                    return@Thread
+                }
+
+                val formattedText = VNoteApi.transcribeAudio(baseUrl, uploadFile, apiKey, modelName, language)
                 mainHandler.post {
                     isProcessing = false
                     if (isExiting || isDestroyed) return@post
@@ -699,7 +716,7 @@ class VNoteEngine(
                             file.delete()
                             audioFile = null
                             listener.onResultTextChanged(formattedText, visible = true)
-                            listener.onStatusChanged(completeStatusText(isInternal = false), isError = false)
+                            listener.onStatusChanged("수신 완료!", isError = false)
                         }
                     } else {
                         showNoSpeechState()
@@ -714,6 +731,10 @@ class VNoteEngine(
                     } else {
                         listener.onStatusChanged("전송실패 (${e.message})", isError = true)
                     }
+                }
+            } finally {
+                if (trimmedFile.exists()) {
+                    trimmedFile.delete()
                 }
             }
         }.start()
@@ -998,26 +1019,7 @@ class WavRecorder(private val outFile: File) {
                         totalAudioLen += read
                     }
                 }
-                val totalDataLen = totalAudioLen + 36
-                val byteRate = (sampleRate * 2).toLong()
-                val header = ByteArray(44)
-                header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
-                header[4] = (totalDataLen and 0xff).toByte(); header[5] = ((totalDataLen shr 8) and 0xff).toByte()
-                header[6] = ((totalDataLen shr 16) and 0xff).toByte(); header[7] = ((totalDataLen shr 24) and 0xff).toByte()
-                header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
-                header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
-                header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0
-                header[20] = 1; header[21] = 0
-                header[22] = 1; header[23] = 0
-                header[24] = (sampleRate and 0xff).toByte(); header[25] = ((sampleRate shr 8) and 0xff).toByte()
-                header[26] = ((sampleRate shr 16) and 0xff).toByte(); header[27] = ((sampleRate shr 24) and 0xff).toByte()
-                header[28] = (byteRate and 0xff).toByte(); header[29] = ((byteRate shr 8) and 0xff).toByte()
-                header[30] = ((byteRate shr 16) and 0xff).toByte(); header[31] = ((byteRate shr 24) and 0xff).toByte()
-                header[32] = 2; header[33] = 0
-                header[34] = 16; header[35] = 0
-                header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
-                header[40] = (totalAudioLen and 0xff).toByte(); header[41] = ((totalAudioLen shr 8) and 0xff).toByte()
-                header[42] = ((totalAudioLen shr 16) and 0xff).toByte(); header[43] = ((totalAudioLen shr 24) and 0xff).toByte()
+                val header = VNoteAudio.buildWavHeader(totalAudioLen, sampleRate)
                 raf.seek(0)
                 raf.write(header)
             }
@@ -1026,10 +1028,34 @@ class WavRecorder(private val outFile: File) {
 }
 
 // ============================================================================
-// 4. 오디오 유틸 (시작/종료 "띠링" 알람음 + 무음/잡음 1차 감지)
+// 4. 오디오 유틸 (시작/종료 "띠링" 알람음 + 무음 감지 및 침묵 구간 트림)
 // ============================================================================
 object VNoteAudio {
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun buildWavHeader(totalAudioLen: Long, sampleRate: Int): ByteArray {
+        val totalDataLen = totalAudioLen + 36
+        val byteRate = (sampleRate * 2).toLong()
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte(); header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte(); header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0
+        header[20] = 1; header[21] = 0
+        header[22] = 1; header[23] = 0
+        header[24] = (sampleRate and 0xff).toByte(); header[25] = ((sampleRate shr 8) and 0xff).toByte()
+        header[26] = ((sampleRate shr 16) and 0xff).toByte(); header[27] = ((sampleRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte(); header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte(); header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = 2; header[33] = 0
+        header[34] = 16; header[35] = 0
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (totalAudioLen and 0xff).toByte(); header[41] = ((totalAudioLen shr 8) and 0xff).toByte()
+        header[42] = ((totalAudioLen shr 16) and 0xff).toByte(); header[43] = ((totalAudioLen shr 24) and 0xff).toByte()
+        return header
+    }
 
     fun playChimeSound(onComplete: (() -> Unit)? = null) {
         val sampleRate = 22050
@@ -1101,23 +1127,23 @@ object VNoteAudio {
         }.start()
     }
 
-    fun hasVoiceActivity(file: File): Boolean {
+    fun prepareVoiceAudio(rawFile: File, outTrimmedFile: File): File? {
         val headerSize = 44L
-        if (!file.exists() || file.length() <= headerSize + 3200L) return false
+        if (!rawFile.exists() || rawFile.length() <= headerSize + 3200L) return null
 
         return try {
-            val bytes = file.readBytes()
+            val bytes = rawFile.readBytes()
             val totalSamples = (bytes.size - 44) / 2
-            if (totalSamples < 1600) return false
+            if (totalSamples < 1600) return null
 
             val skipSamples = if (totalSamples > 3200) 1280 else 320 // 초반 마이크 온 틱 잡음 스킵
             val usableSamples = totalSamples - skipSamples
             val frameSize = 320 // 20ms @ 16kHz
             val frameCount = usableSamples / frameSize
-            if (frameCount <= 0) return false
+            if (frameCount <= 0) return null
 
-            val frameRmsList = ArrayList<Double>(frameCount)
-            val framePeakList = ArrayList<Int>(frameCount)
+            val frameRmsList = DoubleArray(frameCount)
+            val framePeakList = IntArray(frameCount)
             var overallPeak = 0
 
             var offset = 44 + skipSamples * 2
@@ -1135,26 +1161,64 @@ object VNoteAudio {
                     sumSq += sample.toDouble() * sample.toDouble()
                 }
                 if (framePeak > overallPeak) overallPeak = framePeak
-                frameRmsList.add(sqrt(sumSq / frameSize))
-                framePeakList.add(framePeak)
+                frameRmsList[f] = sqrt(sumSq / frameSize)
+                framePeakList[f] = framePeak
             }
 
-            if (overallPeak < 200) return false
+            if (overallPeak < 220) return null
 
-            val sortedRms = frameRmsList.sorted()
+            val sortedRms = frameRmsList.sortedArray()
             val p20 = sortedRms[(sortedRms.size * 0.2).toInt().coerceIn(0, sortedRms.lastIndex)]
             val noiseFloor = min(p20, 300.0)
-            val rmsThreshold = max(80.0, noiseFloor * 2.0)
+            val rmsThreshold = max(85.0, noiseFloor * 2.0)
 
+            val isActive = BooleanArray(frameCount)
             var activeFrames = 0
-            for (i in frameRmsList.indices) {
-                if (frameRmsList[i] >= rmsThreshold && framePeakList[i] >= 200) {
+            for (i in 0 until frameCount) {
+                if (frameRmsList[i] >= rmsThreshold && framePeakList[i] >= 220) {
+                    isActive[i] = true
                     activeFrames++
                 }
             }
-            activeFrames >= 3
+            if (activeFrames < 4) return null
+
+            // 발화 앞뒤 여유 버퍼(앞 300ms, 뒤 400ms)를 유지해 단어 시작/끝 잘림 방지
+            val prePadFrames = 15
+            val postPadFrames = 20
+            val keepFrame = BooleanArray(frameCount)
+            for (i in 0 until frameCount) {
+                if (isActive[i]) {
+                    val start = max(0, i - prePadFrames)
+                    val end = min(frameCount - 1, i + postPadFrames)
+                    for (k in start..end) {
+                        keepFrame[k] = true
+                    }
+                }
+            }
+
+            val keptCount = keepFrame.count { it }
+            if (keptCount <= 0) return null
+            if (keptCount >= (frameCount * 0.85).toInt()) {
+                return rawFile
+            }
+
+            val frameBytes = frameSize * 2
+            val totalAudioLen = keptCount.toLong() * frameBytes
+            val header = buildWavHeader(totalAudioLen, 16000)
+
+            BufferedOutputStream(FileOutputStream(outTrimmedFile)).use { bos ->
+                bos.write(header)
+                val baseOffset = 44 + skipSamples * 2
+                for (f in 0 until frameCount) {
+                    if (keepFrame[f]) {
+                        bos.write(bytes, baseOffset + f * frameBytes, frameBytes)
+                    }
+                }
+                bos.flush()
+            }
+            outTrimmedFile
         } catch (_: Exception) {
-            true
+            rawFile
         }
     }
 }
@@ -1373,8 +1437,7 @@ object VNoteApi {
                     (noSpeechProb >= 0.50 && avgLogprob <= -0.85) ||
                     avgLogprob <= -1.35 ||
                     (compressionRatio >= 2.4 && noSpeechProb >= 0.35) ||
-                    isStrongHallucinationPhrase(segText) ||
-                    (isAmbiguousHallucinationPhrase(segText) && (noSpeechProb >= 0.25 || avgLogprob <= -0.65))
+                    isObviousSubtitleHallucination(segText)
 
                 if (!isLikelyNoSpeech) {
                     validParts.add(segText)
@@ -1385,7 +1448,7 @@ object VNoteApi {
 
         val resultText = json.optString("text", "").trim()
         if (!containsLetterOrDigit(resultText)) return ""
-        if (isStrongHallucinationPhrase(resultText)) return ""
+        if (isObviousSubtitleHallucination(resultText)) return ""
         return resultText
     }
 
@@ -1393,88 +1456,22 @@ object VNoteApi {
         return text.any { it.isLetterOrDigit() }
     }
 
-    private fun normalizeForHallucinationCheck(text: String): String {
-        return text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
-    }
-
-    private fun isStrongHallucinationPhrase(text: String): Boolean {
-        val norm = normalizeForHallucinationCheck(text)
+    private fun isObviousSubtitleHallucination(text: String): Boolean {
+        val norm = text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
         if (norm.isEmpty()) return true
-        val strongSet = setOf(
-            "시청해주셔서감사합니다",
-            "시청해줘서감사합니다",
-            "영상시청해주셔서감사합니다",
-            "구독과좋아요",
-            "좋아요와구독",
-            "구독좋아요",
-            "구독과좋아요부탁드립니다",
-            "구독과좋아요알림설정",
-            "다음영상에서만나요",
-            "자막제공",
-            "자막제작",
-            "한글자막",
-            "mbc뉴스",
-            "kbs뉴스",
-            "sbs뉴스",
-            "ytn뉴스",
-            "jtbc뉴스",
-            "연합뉴스",
-            "이덕영입니다",
-            "thanksforwatching",
-            "thankyouforwatching",
-            "pleasesubscribe",
-            "subtitlesby",
-            "amaraorg",
-            "ご視聴ありがとうございました",
-            "チャンネル登録お願いします",
-            "谢谢观看",
-            "请订阅"
-        )
-        return norm in strongSet ||
-            norm.contains("시청해주셔서감사") ||
+        return norm.contains("시청해주셔서감사") ||
+            norm.contains("시청해줘서감사") ||
             norm.contains("구독과좋아요") ||
-            norm.contains("이덕영입니다") ||
+            norm.contains("좋아요와구독") ||
+            norm.contains("다음영상에서만나요") ||
             norm.contains("thanksforwatching") ||
-            norm.contains("thankyouforwatching")
-    }
-
-    private fun isAmbiguousHallucinationPhrase(text: String): Boolean {
-        val norm = normalizeForHallucinationCheck(text)
-        val set = setOf(
-            "안녕하세요",
-            "안녕하세요반갑습니다",
-            "감사합니다",
-            "고맙습니다",
-            "수고하셨습니다",
-            "죄송합니다",
-            "안녕히계세요",
-            "안녕히가세요",
-            "네",
-            "아니요",
-            "응",
-            "아",
-            "음",
-            "어",
-            "어어",
-            "음음",
-            "hello",
-            "hi",
-            "thankyou",
-            "thanks",
-            "bye",
-            "goodbye",
-            "you",
-            "yes",
-            "no",
-            "okay",
-            "ok",
-            "こんにちは",
-            "ありがとうございます",
-            "ありがとうございました",
-            "你好",
-            "谢谢"
-        )
-        return norm in set
+            norm.contains("thankyouforwatching") ||
+            norm.contains("pleasesubscribe") ||
+            norm.contains("subtitlesby") ||
+            norm.contains("amaraorg") ||
+            norm.contains("ご視聴ありがとうございました") ||
+            norm.contains("チャンネル登録お願いします") ||
+            norm.contains("谢谢观看")
     }
 
     fun formatSentencesWithDoubleSpace(raw: String): String {
