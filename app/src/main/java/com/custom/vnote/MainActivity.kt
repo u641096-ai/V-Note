@@ -792,7 +792,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         updateSttModeUI()
 
         // --------------------------------------------------------------------
-        // 공통 설정 영역 (언어, 글씨 크기, 하드웨어 키 매핑)
+        // 공통 설정 영역 (언어, 외부 STT 감도, 글씨 크기, 하드웨어 키 매핑)
         // --------------------------------------------------------------------
         val langLabel = TextView(this).apply {
             text = "\n음성인식 언어 선택 (기본값: 한국어)"
@@ -853,6 +853,31 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
+        val inputBoxWidth = max(120, (140f * scale).roundToInt())
+
+        val sensitivityInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(VNotePrefs.getVoiceSensitivity(this@MainActivity).toString())
+            setTextColor(Color.BLACK)
+            textSize = uiSize
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(inputBoxWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val sensitivityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 18, 0, 2)
+            addView(TextView(this@MainActivity).apply {
+                text = "외부 STT 감도 (1:둔감~10:예민, 기본5)"
+                setTextColor(Color.BLACK)
+                textSize = uiSize
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(sensitivityInput)
+        }
+
         val sizeHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -865,8 +890,6 @@ class MainActivity : Activity(), VNoteEngine.Listener {
             textSize = uiSize
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        val inputBoxWidth = max(120, (140f * scale).roundToInt())
 
         val statusSizeInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -1010,6 +1033,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                     keyInput.clearFocus()
                     customModelInput.clearFocus()
                     customLangInput.clearFocus()
+                    sensitivityInput.clearFocus()
                     statusSizeInput.clearFocus()
                     bodySizeInput.clearFocus()
                     buttonSizeInput.clearFocus()
@@ -1086,6 +1110,8 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                 selectedLangCode
             }
 
+            val newSensitivity = (sensitivityInput.text.toString().trim().toIntOrNull()
+                ?: VNotePrefs.DEFAULT_VOICE_SENSITIVITY).coerceIn(1, 10)
             val newStatusSize = (statusSizeInput.text.toString().trim().toFloatOrNull() ?: 23f).coerceIn(10f, 50f)
             val newBodySize = (bodySizeInput.text.toString().trim().toFloatOrNull() ?: 18f).coerceIn(10f, 50f)
             val newButtonSize = (buttonSizeInput.text.toString().trim().toFloatOrNull() ?: 13.5f).coerceIn(8f, 36f)
@@ -1098,6 +1124,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
                 model = newModel,
                 models = availableModels,
                 language = newLanguage,
+                voiceSensitivity = newSensitivity,
                 statusSize = newStatusSize,
                 bodySize = newBodySize,
                 buttonSize = newButtonSize,
@@ -1118,6 +1145,7 @@ class MainActivity : Activity(), VNoteEngine.Listener {
         container.addView(langLabel)
         container.addView(langSpinner)
         container.addView(customLangInput)
+        container.addView(sensitivityRow)
         container.addView(sizeHeaderRow)
         container.addView(statusSizeRow)
         container.addView(bodySizeRow)
